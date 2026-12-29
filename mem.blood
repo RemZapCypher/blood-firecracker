@@ -4,26 +4,85 @@ namespace fc.mem
 @derive(Copy)
 pub struct Region { gpa: u64, host: fc.sys.Raw }
 
-pub struct GuestMemory { regions: Vec<Region> }
+pub struct GuestMemory {
+    regions: Vec<Region>,
+    /// One bit per page the VMM may have written, counted across the regions in order. KVM logs
+    /// only what the guest itself writes. None when dirty pages are not tracked.
+    dirty: Option<fc.sys.Raw> = .None,
+    /// Untouched pages read from a snapshot file, so a discarded page must be mapped anew.
+    from_file: bool = false,
+}
 
 /// The guest named memory it does not have.
 @derive(Copy, Show)
 pub struct BadAddress { gpa: u64, len: u64 }
 
-pub fn GuestMemory.allocate(size: u64) -> GuestMemory needs { fc.sys.Sys } fails { fc.sys.Error } {
+const PAGE: u64 = 4096
+/// `MAP_PRIVATE | MAP_NORESERVE`
+const FILE_FLAGS: i32 = 0x4002
+
+fn new_bitmap(size: u64, track: bool) -> Option<fc.sys.Raw> needs { fc.sys.Sys } fails { fc.sys.Error } {
+    if track { .Some(fc.sys.alloc((size / PAGE + 63) / 64 * 8 + PAGE)?) } else { .None }
+}
+
+pub fn GuestMemory.allocate(size: u64, track: bool) -> GuestMemory needs { fc.sys.Sys } fails { fc.sys.Error } {
     let regions: Vec<Region> = []
     for r in fc.layout.memory_regions(size) {
         regions.push(Region { gpa: r.start, host: fc.sys.alloc(r.size)? })
     }
-    GuestMemory { regions }
+    GuestMemory { regions, dirty: new_bitmap(size, track)? }
 }
 
-/// The host window onto `len` bytes at guest address `gpa`, when one region holds them all.
-pub fn GuestMemory.window(m: GuestMemory, gpa: u64, len: u64) -> fc.sys.Raw fails { BadAddress } {
+/// Maps a snapshot's memory file. Pages are read as the guest touches them, and its writes stay
+/// out of the file.
+pub fn GuestMemory.from_snapshot(size: u64, path: str, track: bool) -> GuestMemory needs { fc.sys.Sys } fails { fc.sys.Error } {
+    let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
+    defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
+    if fc.sys.file_size(fd)? < size { fail fc.sys.Error { what: "memory file $path is smaller than the guest's memory" } }
+    let regions: Vec<Region> = []
+    let at: u64 = 0
+    for r in fc.layout.memory_regions(size) {
+        let addr = fc.sys.Sys.mmap(0, r.size, fc.sys.PROT_RW, FILE_FLAGS, fd, at.to_i64())
+        if addr == std.u64.MAX { fail fc.sys.Error { what: "cannot map memory file $path" } }
+        regions.push(Region { gpa: r.start, host: fc.sys.Raw { addr, len: r.size } })
+        at += r.size
+    }
+    GuestMemory { regions, dirty: new_bitmap(size, track)?, from_file: true }
+}
+
+pub fn GuestMemory.size(m: GuestMemory) -> u64 {
+    let n: u64 = 0
+    for r in m.regions { n += r.host.len }
+    n
+}
+
+/// The host window onto `len` bytes at guest address `gpa`, when one region holds them all. The
+/// caller may write through it, so its pages count as dirty.
+pub fn GuestMemory.window(m: GuestMemory, gpa: u64, len: u64) -> fc.sys.Raw needs { std.Unsafe } fails { BadAddress } {
+    let before: u64 = 0
     for r in m.regions {
-        if gpa >= r.gpa && r.host.has(gpa - r.gpa, len) { return r.host.sub(gpa - r.gpa, len) }
+        if gpa >= r.gpa && r.host.has(gpa - r.gpa, len) {
+            if m.dirty is .Some(bits) {
+                if len > 0 { mark(bits, (before + gpa - r.gpa) / PAGE, (before + gpa - r.gpa + len - 1) / PAGE) }
+            }
+            return r.host.sub(gpa - r.gpa, len)
+        }
+        before += r.host.len
     }
     fail BadAddress { gpa, len }
+}
+
+fn mark(bits: fc.sys.Raw, first: u64, last: u64) needs { std.Unsafe } {
+    for p in first..last + 1 { bits.put8(p / 8, bits.get8(p / 8) | (1 << (p % 8)).to_u8()) }
+}
+
+/// Gives whole pages back to the host; the guest then reads zeros there.
+pub fn GuestMemory.discard(m: GuestMemory, gpa: u64, len: u64) needs { fc.sys.Sys, std.Unsafe } fails { BadAddress } {
+    let w = m.window(gpa, len)?
+    if m.from_file {
+        // MADV_DONTNEED would bring back the snapshot's contents.
+        let _ = fc.sys.Sys.mmap(w.addr, w.len, fc.sys.PROT_RW, fc.sys.MAP_ANON | 16, -1, 0)
+    } else { let _ = fc.sys.Sys.madvise(w.addr, w.len, 4) ?? -1 }
 }
 
 pub fn GuestMemory.write(m: GuestMemory, gpa: u64, src: [u8]) needs { std.Unsafe } fails { BadAddress } {
@@ -32,4 +91,104 @@ pub fn GuestMemory.write(m: GuestMemory, gpa: u64, src: [u8]) needs { std.Unsafe
 
 pub fn GuestMemory.write64(m: GuestMemory, gpa: u64, v: u64) needs { std.Unsafe } fails { BadAddress } {
     m.window(gpa, 8)?.put64(0, v)
+}
+
+/// Writes guest memory to `path`, laid out region after region. A `diff` writes only the pages
+/// that may have changed since the last snapshot, over whatever the file already holds.
+pub fn GuestMemory.save(m: GuestMemory, vm: i32, path: str, diff: bool, sync: bool) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let fd = fc.sys.open(path, fc.sys.O_RDWR | fc.sys.O_CREAT)?
+    defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
+    let bad = fc.sys.Error { what: "cannot write memory file $path" }
+    // A file of the right size is not truncated: this guest may be running from it.
+    if fc.sys.file_size(fd)? != m.size() {
+        if (fc.sys.Sys.ftruncate(fd, 0) ?? -1) != 0 { fail bad }
+        if (fc.sys.Sys.ftruncate(fd, m.size().to_i64()) ?? -1) != 0 { fail bad }
+    }
+    let largest: u64 = 0
+    for r in m.regions { largest = std.num.max(largest, r.host.len) }
+    let map = fc.sys.alloc(largest / PAGE + PAGE)?
+    defer { let _ = fc.sys.Sys.munmap(map.addr, map.len) ?? -1 }
+    let base: u64 = 0
+    for i in 0..m.regions.len() {
+        let r = m.regions[i].host
+        let pages = r.len / PAGE
+        if m.dirty is .Some(own) {
+            // Reading KVM's log also clears it: struct kvm_dirty_log.
+            let words = (pages + 63) / 64
+            let ask = map.sub(words * 8, 16)
+            ask.put32(0, i.to_u32())
+            ask.put64(8, map.addr)
+            let _ = fc.sys.ioctl(vm, fc.kvm.GET_DIRTY_LOG, ask.addr, "cannot read the dirty page log")?
+            for n in 0..pages {
+                let at = base / PAGE + n
+                if own.get8(at / 8) & (1 << (at % 8)).to_u8() != 0 { map.put8(n / 8, map.get8(n / 8) | (1 << (n % 8)).to_u8()) }
+            }
+        } else if diff {
+            // Without a log, every resident page may have changed.
+            if (fc.sys.Sys.mincore(r.addr, r.len, map.addr) ?? -1) != 0 { fail bad }
+        }
+        if !diff { if !fc.sys.write_exact(fd, r, base) { fail bad } } else {
+            let tracked = m.dirty is .Some(_)
+            let n: u64 = 0
+            while n < pages {
+                let start = n
+                while n < pages && is_set(map, n, tracked) { n += 1 }
+                if n > start { if !fc.sys.write_exact(fd, r.sub(start * PAGE, (n - start) * PAGE), base + start * PAGE) { fail bad } }
+                if n == start { n += 1 }
+            }
+        }
+        base += r.len
+    }
+    if m.dirty is .Some(own) { for i in 0..own.len / 8 { own.put64(i * 8, 0) } }
+    if sync { if (fc.sys.Sys.fsync(fd) ?? -1) != 0 { fail bad } }
+}
+
+/// Reads page `n` of a bitmap (`bits`) or of a `mincore` vector.
+fn is_set(map: fc.sys.Raw, n: u64, bits: bool) -> bool needs { std.Unsafe } {
+    if bits { map.get8(n / 8) & (1 << (n % 8)).to_u8() != 0 } else { map.get8(n) & 1 != 0 }
+}
+
+/// Lets another process supply the guest's pages: registers all memory with a userfaultfd, and
+/// hands it over with a description of the regions to whoever listens at `path`.
+pub fn GuestMemory.share_faults(m: GuestMemory, path: str) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let dev = fc.sys.open("/dev/userfaultfd", fc.sys.O_RDWR)?
+    defer { let _ = fc.sys.Sys.close(dev) ?? -1 }
+    let uffd = fc.sys.ioctl(dev, 0xaa00, 0x80800, "cannot create a userfaultfd")?
+    let buf = fc.sys.alloc(16384)?
+    buf.put64(0, 0xaa)
+    buf.put64(8, 8) // UFFD_FEATURE_EVENT_REMOVE
+    let _ = fc.sys.ioctl(uffd, 0xc018aa3f, buf.addr, "cannot set up the userfaultfd")?
+    let parts: Vec<str> = []
+    let offset: u64 = 0
+    for r in m.regions {
+        buf.put64(0, r.host.addr)
+        buf.put64(8, r.host.len)
+        buf.put64(16, 1) // missing pages
+        buf.put64(24, 0)
+        let _ = fc.sys.ioctl(uffd, 0xc020aa00, buf.addr, "cannot register guest memory")?
+        parts.push("{\"base_host_virt_addr\":${r.host.addr},\"size\":${r.host.len},\"offset\":$offset,\"page_size\":4096,\"page_size_kib\":4096}")
+        offset += r.host.len
+    }
+    // The connection stays open for as long as this process lives.
+    let sock = fc.sys.unix_connect(path)?
+    let text = "[${std.text.join(parts, ",")}]"
+    // A struct msghdr at 0, its iovec at 64, and an SCM_RIGHTS message at 96.
+    let len = text.len()
+    buf.put_bytes(4096, std.bytes.of_str(text))
+    buf.put64(0, 0)
+    buf.put64(8, 0)
+    buf.put64(16, buf.addr + 64)
+    buf.put64(24, 1)
+    buf.put64(32, buf.addr + 96)
+    buf.put64(40, 24)
+    buf.put64(48, 0)
+    buf.put64(64, buf.addr + 4096)
+    buf.put64(72, len)
+    buf.put64(96, 20)
+    buf.put32(104, 1)
+    buf.put32(108, 1)
+    buf.put32(112, uffd.to_u32())
+    if (fc.sys.Sys.sendmsg(sock, buf.addr, 0x4000) ?? -1) != len.to_i64() {
+        fail fc.sys.Error { what: "cannot reach the page fault handler at $path" }
+    }
 }

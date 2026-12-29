@@ -17,11 +17,14 @@ untrusted code: it has no jailer and no seccomp filter yet.
 - Rate limiters on block, network and entropy
 - The API over a Unix socket: configuration, `InstanceStart`, pause and resume, `SendCtrlAltDel`, and
   updates to drives, network interfaces and the balloon
+- Snapshots: full and diff, loaded from a file or through a userfaultfd page fault handler, with
+  overrides for TAPs, drives and the vsock path. The state file is this port's own format: it cannot
+  be exchanged with Firecracker
 - `--config-file`, with or without `--no-api`. Fields that are not supported are refused, not ignored
 
 ## Not ported yet
 
-pmem, memory hotplug, PCI and device hotplug, CPU templates, logger and metrics, snapshots, the
+pmem, memory hotplug, PCI and device hotplug, CPU templates, logger and metrics, `SharedMemfd` snapshots, the
 jailer, seccomp filters, gdb, vhost-user and io_uring block engines, and aarch64. Free page hinting and
 reporting are missing from the balloon. On AMD hosts only the common part of CPUID normalization
 applies. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
@@ -46,8 +49,8 @@ blood build -o build/firecracker
 
 ## Test
 
-`blood test` runs the unit tests. `tests/boot.sh` boots real guests, and `tests/api.sh` drives one through
-the API with every device attached, in its own network namespace. Both read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see its getting-started guide).
+`blood test` runs the unit tests. `tests/boot.sh` boots real guests, `tests/api.sh` drives one
+through the API with every device attached, and `tests/snapshot.sh` saves and restores one. They read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see its getting-started guide).
 
 ## License
 

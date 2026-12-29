@@ -35,7 +35,7 @@ pub struct Chain { head: u16, segs: Vec<Seg> }
 pub struct BrokenQueue {}
 
 /// Whether the driver's rings are aligned, sized and wholly inside guest memory.
-pub fn Queue.is_valid(q: Queue, m: fc.mem.GuestMemory) -> bool {
+pub fn Queue.is_valid(q: Queue, m: fc.mem.GuestMemory) -> bool needs { std.Unsafe } {
     let n = q.size.to_u64()
     if !q.ready || n == 0 || q.size > QUEUE_MAX || q.size.popcount() != 1 { return false }
     if q.desc % 16 != 0 || q.avail % 2 != 0 || q.used % 4 != 0 { return false }
@@ -47,7 +47,7 @@ pub fn Queue.is_valid(q: Queue, m: fc.mem.GuestMemory) -> bool {
     } catch { fc.mem.BadAddress { .. } => false }
 }
 
-fn window(m: fc.mem.GuestMemory, gpa: u64, len: u64) -> fc.sys.Raw fails { BrokenQueue } {
+fn window(m: fc.mem.GuestMemory, gpa: u64, len: u64) -> fc.sys.Raw needs { std.Unsafe } fails { BrokenQueue } {
     try { m.window(gpa, len)? } catch { fc.mem.BadAddress { .. } => fail BrokenQueue {} }
 }
 
@@ -96,7 +96,7 @@ pub fn Queue.push_used(mut q: Queue, m: fc.mem.GuestMemory, head: u16, written: 
 }
 
 /// The host windows of a chain's segments, or none if any lies outside guest memory.
-pub fn windows(m: fc.mem.GuestMemory, segs: [Seg]) -> Vec<fc.sys.Raw> {
+pub fn windows(m: fc.mem.GuestMemory, segs: [Seg]) -> Vec<fc.sys.Raw> needs { std.Unsafe } {
     let out: Vec<fc.sys.Raw> = []
     for s in segs {
         try { out.push(m.window(s.addr, s.len.to_u64())?) } catch { fc.mem.BadAddress { .. } => return [] }
@@ -170,7 +170,7 @@ pub fn Transport.read(t: Transport, offset: u64, size: u64) -> u64 {
     }
 }
 
-pub fn Transport.write(mut t: Transport, m: fc.mem.GuestMemory, offset: u64, size: u64, v: u64) -> Event {
+pub fn Transport.write(mut t: Transport, m: fc.mem.GuestMemory, offset: u64, size: u64, v: u64) -> Event needs { std.Unsafe } {
     if offset >= 0x100 {
         if !t.in_state(DRIVER, FAILED | NEEDS_RESET) { return .Nothing }
         let at = offset - 0x100
@@ -221,7 +221,7 @@ fn Transport.configure_queue(mut t: Transport, offset: u64, v: u32) {
 }
 
 /// Moves the device status along the one path the specification allows.
-fn Transport.set_status(mut t: Transport, m: fc.mem.GuestMemory, v: u32) -> Event {
+fn Transport.set_status(mut t: Transport, m: fc.mem.GuestMemory, v: u32) -> Event needs { std.Unsafe } {
     if v & FAILED != 0 { t.status |= FAILED; return .Nothing }
     if v == 0 {
         t.status = 0
@@ -247,4 +247,37 @@ fn Transport.set_status(mut t: Transport, m: fc.mem.GuestMemory, v: u32) -> Even
         if !q.is_valid(m) { t.break_down(); return .Interrupt }
     }
     .Activate
+}
+
+pub fn Transport.save(t: Transport, mut out: Vec<u8>) {
+    for v in [t.status, t.irq_status, t.generation, t.features_select, t.driver_select, t.queue_select] { out.push_u32_le(v) }
+    out.push_u64_le(t.acked)
+    fc.state.put_blob(mut out, t.config)
+    for q in t.queues {
+        for v in [q.size, if q.ready { 1 } else { 0 }, q.next_avail.to_u32(), q.next_used.to_u32()] { out.push_u32_le(v) }
+        for v in [q.desc, q.avail, q.used] { out.push_u64_le(v) }
+    }
+}
+
+/// Reads back what `save` wrote. The rings are checked again: the file is not trusted more than
+/// the guest is.
+pub fn Transport.restore(mut t: Transport, mut r: fc.state.Reader, m: fc.mem.GuestMemory) needs { std.Unsafe } fails { fc.sys.Error } {
+    t.status = r.u32()?
+    t.irq_status = r.u32()?
+    t.generation = r.u32()?
+    t.features_select = r.u32()?
+    t.driver_select = r.u32()?
+    t.queue_select = r.u32()?
+    t.acked = r.u64()? & t.features
+    let config = r.blob()?
+    if config.len() != t.config.len() { fail fc.sys.Error { what: "invalid snapshot: a device does not match its configuration" } }
+    t.config = move config
+    for i in 0..t.queues.len() {
+        let q = Queue {
+            size: r.u32()?, ready: r.flag()?, next_avail: r.u32()?.to_u16(), next_used: r.u32()?.to_u16(),
+            desc: r.u64()?, avail: r.u64()?, used: r.u64()?,
+        }
+        if t.is_active() && !q.is_valid(m) { fail fc.sys.Error { what: "invalid snapshot: a device queue is outside guest memory" } }
+        t.queues[i] = q
+    }
 }

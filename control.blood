@@ -21,10 +21,78 @@ pub fn configure(mut c: fc.config.Config, mut api: fc.http.Server) -> fc.vmm.Vm 
                 } catch { fc.sys.Error { what } => api.reply(fd, fc.http.fault("Start microvm error: $what")) }
                 continue
             }
+            if r.method == "PUT" && r.path == "/snapshot/load" {
+                let wanted: Vec<(fc.snapshot.Load, bool)> = []
+                try {
+                    if c.kernel != "" || c.device_count() > 0 {
+                        fail fc.sys.Error { what: "Loading a microVM snapshot not allowed after configuring boot-specific resources." }
+                    }
+                    wanted.push(read_load(r.body)?)
+                } catch {
+                    std.json.Bad { .. } => api.reply(fd, malformed()),
+                    fc.sys.Error { what } => api.reply(fd, fc.http.fault("Load snapshot error: $what")),
+                }
+                // A load that fails halfway leaves devices and memory behind, so it ends the process.
+                for (l, resume) in wanted {
+                    try {
+                        let vm = fc.snapshot.load(l, mut c)?
+                        if resume { try { resume_vm(vm)? } catch { fc.sys.Error { what } => vm.stop(1, what) } }
+                        api.reply(fd, fc.http.ok())
+                        return vm
+                    } catch { fc.sys.Error { what } => {
+                        api.reply(fd, fc.http.fault("Load snapshot error: $what"))
+                        fail fc.sys.Error { what }
+                    } }
+                }
+                continue
+            }
             api.reply(fd, before_boot(mut c, r))
         }
         continue
     }
+}
+
+/// Lets a paused microVM run, for the first time after a restore or again.
+fn resume_vm(vm: fc.vmm.Vm) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    let restored = vm.devices.with { mut d => std.mem.replace(mut d.restored, false) }
+    fc.snapshot.start_clocks(vm)?
+    if restored { vm.kick() }
+    vm.resume()
+}
+
+fn read_load(body: str) -> (fc.snapshot.Load, bool) fails { std.json.Bad, fc.sys.Error } {
+    let j = std.json.Cursor.new(std.bytes.of_str(body))
+    fc.config.known(j, ["snapshot_path", "mem_file_path", "mem_backend", "enable_diff_snapshots", "track_dirty_pages",
+        "resume_vm", "network_overrides", "vsock_override", "drive_overrides", "clock_realtime"])?
+    let memory = j.opt_str("mem_file_path")?
+    let uffd = false
+    if j.opt_field("mem_backend")? is .Some(b) {
+        if memory is .Some(_) { fail fc.sys.Error { what: "too many fields: either `mem_backend` or `mem_file_path` exclusively is required" } }
+        let kind = b.field("backend_type")?.as_str()?
+        if kind != "File" && kind != "Uffd" { fail fc.sys.Error { what: "backend_type must be File or Uffd" } }
+        uffd = kind == "Uffd"
+        memory = .Some(b.field("backend_path")?.as_str()?)
+    }
+    let .Some(from) = memory else { fail fc.sys.Error { what: "missing field: either `mem_backend` or `mem_file_path` is required" } }
+    let vsock: Option<str> = .None
+    if j.opt_field("vsock_override")? is .Some(v) { vsock = .Some(v.field("uds_path")?.as_str()?) }
+    let l = fc.snapshot.Load {
+        path: j.field("snapshot_path")?.as_str()?, memory: from, uffd, vsock,
+        track: j.bool_or("track_dirty_pages", false)? || j.bool_or("enable_diff_snapshots", false)?,
+        realtime: j.bool_or("clock_realtime", false)?,
+        taps: read_pairs(j, "network_overrides", "iface_id", "host_dev_name")?,
+        drives: read_pairs(j, "drive_overrides", "drive_id", "path_on_host")?,
+    }
+    (l, j.bool_or("resume_vm", false)?)
+}
+
+fn read_pairs(j: std.json.Cursor, list: str, key: str, value: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    if j.opt_field(list)? is .Some(l) {
+        let it = l
+        while it.next_elem()? is .Some(e) { out.push((e.field(key)?.as_str()?, e.field(value)?.as_str()?)) }
+    }
+    out
 }
 
 fn action(body: str) -> str {
@@ -82,7 +150,7 @@ pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply
                 let a = j.field("action_type")?.as_str()?
                 return fc.http.fault(if a == "SendCtrlAltDel" || a == "FlushMetrics" { POST_BOOT_ONLY } else { "unknown action $a" })
             },
-            "PATCH vm" | "PATCH drives" | "PATCH network-interfaces" | "PATCH balloon" | "GET balloon" =>
+            "PATCH vm" | "PUT snapshot" | "PATCH drives" | "PATCH network-interfaces" | "PATCH balloon" | "GET balloon" =>
                 return fc.http.fault(POST_BOOT_ONLY),
             _ => return unknown(r),
         }
@@ -115,7 +183,7 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
             "PATCH vm" => {
                 let state = j.field("state")?.as_str()?
                 if state == "Paused" { if !paused { vm.pause() } }
-                else if state == "Resumed" { if paused { vm.resume() } }
+                else if state == "Resumed" { if paused { resume_vm(vm)? } }
                 else { return fc.http.fault("state must be Paused or Resumed") }
             },
             "PUT actions" => {
@@ -125,6 +193,15 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
                 let queued = vm.devices.with { mut d => d.keyboard.ctrl_alt_del() }
                 if !queued { return fc.http.fault("Internal VMM error: the keyboard buffer is full") }
                 fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD)
+            },
+            "PUT snapshot" => {
+                if id != "create" { return fc.http.fault(PRE_BOOT_ONLY) }
+                if !paused { return fc.http.fault("Create snapshot error: Operation not allowed: save/restore unavailable while running") }
+                fc.config.known(j, ["snapshot_type", "snapshot_path", "mem_file_path", "sync_snapshot_files"])?
+                let kind = j.str_or("snapshot_type", "Full")?
+                if kind != "Full" && kind != "Diff" { return fc.http.fault("snapshot_type must be Full or Diff") }
+                let path = j.field("snapshot_path")?.as_str()?
+                fc.snapshot.create(vm, c, path, j.field("mem_file_path")?.as_str()?, kind == "Diff", j.bool_or("sync_snapshot_files", true)?)?
             },
             "PATCH drives" => { match_id(j, "drive_id", id)?; update_drive(vm, mut c, j, id)? },
             "PATCH network-interfaces" => { match_id(j, "iface_id", id)?; update_iface(vm, mut c, j, id)? },

@@ -452,3 +452,18 @@ pub fn connect_port(line: [u8]) -> Option<u32> {
     let n = std.text.parse_u64(words[1]) ?? std.u64.MAX
     if n > std.u32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
 }
+
+/// Tells a restored guest that its connections are gone, on the event queue.
+pub fn Vsock.announce_reset(mut v: Vsock, m: fc.mem.GuestMemory) needs { std.Unsafe } {
+    if !v.t.is_active() { return }
+    let q = v.t.queues[2]
+    try {
+        let .Some(c) = q.pop(m)? else { return }
+        let w = fc.virtio.windows(m, c.segs)
+        // VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
+        if w.len() > 0 { if w[0].len >= 4 && c.segs[0].write { w[0].put32(0, 0) } }
+        q.push_used(m, c.head, 4)?
+    } catch { fc.virtio.BrokenQueue {} => return }
+    v.t.queues[2] = q
+    v.t.mark_used()
+}

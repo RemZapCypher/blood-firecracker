@@ -107,8 +107,7 @@ fn discard_pages(m: fc.mem.GuestMemory, list: fc.sys.Raw) needs { fc.sys.Sys, st
         if count > 0 && page == start + count { count += 1; continue }
         if count > 0 {
             try {
-                let w = m.window(start * 4096, count * 4096)?
-                let _ = fc.sys.Sys.madvise(w.addr, w.len, 4) ?? -1
+                m.discard(start * 4096, count * 4096)?
             } catch { fc.mem.BadAddress { .. } => {} }
         }
         start = page
@@ -127,4 +126,17 @@ pub fn Balloon.tick(mut b: Balloon, m: fc.mem.GuestMemory, now: u64) -> bool nee
     b.t.queues[2] = q
     b.t.mark_used()
     true
+}
+
+/// Whether the driver's statistics buffer is here goes with the device: without it the guest
+/// would never send another.
+pub fn Balloon.save(b: Balloon, mut out: Vec<u8>) {
+    b.t.save(mut out)
+    out.push_u32_le(if b.stats_head is .Some(h) { h.to_u32() } else { std.u32.MAX })
+}
+
+pub fn Balloon.restore(mut b: Balloon, mut r: fc.state.Reader, m: fc.mem.GuestMemory) needs { std.Unsafe } fails { fc.sys.Error } {
+    b.t.restore(mut r, m)?
+    let head = r.u32()?
+    b.stats_head = if head == std.u32.MAX { .None } else { .Some(head.to_u16()) }
 }

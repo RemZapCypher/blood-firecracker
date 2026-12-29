@@ -173,6 +173,10 @@ test "vsock connect lines" {
 }
 
 test "virtio status follows the one allowed path" {
+    provide { std.Unsafe } { check_status() }
+}
+
+fn check_status() needs { std.Unsafe } {
     let m = fc.mem.GuestMemory { regions: [] }
     let t = fc.virtio.Transport.new(4, 0, [], 1)
     assert t.write(m, 0x70, 4, 4) == .Nothing
@@ -290,4 +294,19 @@ test "the metadata stack serves a request over tcp" {
     s.receive(segment(9, 77, 16, ""), store, nonce, 7)
     let .Some(rst) = s.next_frame(7) else { fail std.NotFound {} }
     assert rst[47] == 4 && std.bytes.load_u32_be(rst, 38) == 77
+}
+
+test "a state file detects damage" {
+    assert fc.state.crc64(b"123456789") == 0x995dc9bbdf1939fa
+    let out = fc.state.start()
+    out.push_u32_le(7)
+    fc.state.put_blob(mut out, b"abc")
+    let sum = fc.state.crc64(out)
+    out.push_u64_le(sum)
+    let r = fc.state.open(out.clone())?
+    assert r.u32()? == 7
+    assert r.blob()? == b"abc".to_vec()
+    assert (try r.u32()) is .Err(_)
+    out[9] = 1
+    assert (try fc.state.open(move out)) is .Err(_)
 }

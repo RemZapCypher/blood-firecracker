@@ -17,6 +17,8 @@ pub struct Devices {
     blocks: Vec<fc.block.Block>, nets: Vec<fc.net.Net>, balloons: Vec<fc.misc.Balloon>,
     vsocks: Vec<fc.vsock.Vsock>, rngs: Vec<fc.misc.Rng>,
     store: fc.mmds.Store,
+    /// Set from a restore until the guest first runs, with its clocks if they must wait for that.
+    restored: bool = false, held: Option<fc.snapshot.Held> = .None,
     /// The guest accepted or reset a device, or queued work, that changes what the event loop
     /// waits for.
     wake: bool = false,
@@ -36,11 +38,11 @@ pub struct Gate {
 
 /// A built microVM. Only the devices and the gate change once it runs.
 pub struct Vm {
-    fd: i32, mem: fc.mem.GuestMemory, vcpus: Vec<Vcpu>, tty: fc.console.Saved, wake: i32,
+    kvm: i32, fd: i32, mem: fc.mem.GuestMemory, vcpus: Vec<Vcpu>, tty: fc.console.Saved, wake: i32,
     gate: Gate, devices: std.sync.Mutex<Devices>,
 }
 
-fn setup_vm(kvm: i32) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+pub fn setup_vm(kvm: i32) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let version = fc.sys.ioctl(kvm, fc.kvm.GET_API_VERSION, 0, "cannot read the KVM version")?
     if version != fc.kvm.API_VERSION { fail fc.sys.Error { what: "unsupported KVM API version $version" } }
     for cap in fc.kvm.REQUIRED_CAPS {
@@ -72,10 +74,10 @@ fn enable_cap(vm: i32, cap: u64) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys
     let _ = fc.sys.ioctl(vm, fc.kvm.ENABLE_CAP, buf.addr, "cannot enable KVM capability $cap")?
 }
 
-fn attach_memory(vm: i32, m: fc.mem.GuestMemory) needs { fc.kvm.Kvm } fails { fc.sys.Error } {
+pub fn attach_memory(vm: i32, m: fc.mem.GuestMemory) needs { fc.kvm.Kvm } fails { fc.sys.Error } {
     for i in 0..m.regions.len() {
         let r = m.regions[i]
-        let slot = fc.kvm.MemoryRegion { slot: i.to_u32(), gpa: r.gpa, size: r.host.len, host: r.host.addr }
+        let slot = fc.kvm.MemoryRegion { slot: i.to_u32(), gpa: r.gpa, size: r.host.len, host: r.host.addr, flags: if m.dirty is .Some(_) { 1 } else { 0 } }
         try { let _ = fc.kvm.Kvm.memory_region(vm, fc.kvm.SET_USER_MEMORY_REGION, mut slot)? } catch {
             std.os.Errno { code } => fail fc.sys.Error { what: "cannot attach guest memory: errno $code" },
         }
@@ -90,7 +92,7 @@ fn new_store(c: fc.config.Config) -> fc.mmds.Store needs { fc.sys.Sys, std.Unsaf
     s
 }
 
-fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+pub fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let d = Devices {
         uart: fc.serial.Uart.new(), keyboard: fc.serial.Keyboard.new(),
         slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [], store: new_store(c)?,
@@ -124,7 +126,7 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
     if c.kernel == "" { fail fc.sys.Error { what: "Cannot start microvm without kernel configuration." } }
     let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
     let vm = setup_vm(kvm)?
-    let m = fc.mem.GuestMemory.allocate(c.mem_mib << 20)?
+    let m = fc.mem.GuestMemory.allocate(c.mem_mib << 20, c.track_dirty)?
     attach_memory(vm, m)?
 
     let kernel = fc.loader.load(m, c.kernel)?
@@ -143,24 +145,67 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
     }
 
     let host_cpuid = fc.cpuid.supported(kvm)?
+    let vcpus = new_vcpus(kvm, vm, c.vcpus)?
+    for v in vcpus {
+        fc.cpu.configure(v.fd, kernel.entry, fc.cpuid.normalize(host_cpuid, v.index, c.vcpus.to_u32(), c.smt))?
+    }
+    start_generation(m)?
+    assemble(kvm, vm, move m, move vcpus, move devices, false)?
+}
+
+pub fn new_vcpus(kvm: i32, vm: i32, count: u64) -> Vec<Vcpu> needs { fc.sys.Sys } fails { fc.sys.Error } {
     let run_size = fc.sys.ioctl(kvm, fc.kvm.GET_VCPU_MMAP_SIZE, 0, "cannot size kvm_run")?.to_u64()
     let vcpus: Vec<Vcpu> = []
-    let tids: Vec<std.sync.Atomic<u32>> = []
-    for i in 0..c.vcpus {
+    for i in 0..count {
         let fd = fc.sys.ioctl(vm, fc.kvm.CREATE_VCPU, i, "cannot create vCPU $i")?
         let addr = fc.sys.Sys.mmap(0, run_size, fc.sys.PROT_RW, fc.sys.MAP_SHARED, fd, 0)
         if addr == std.u64.MAX { fail fc.sys.Error { what: "cannot map kvm_run" } }
         vcpus.push(Vcpu { index: i.to_u32(), fd, run: fc.sys.Raw { addr, len: run_size }, mask: fc.sys.alloc(4096)? })
-        tids.push(std.sync.Atomic.new(0))
     }
-    for v in vcpus {
-        fc.cpu.configure(v.fd, kernel.entry, fc.cpuid.normalize(host_cpuid, v.index, c.vcpus.to_u32(), c.smt))?
-    }
+    vcpus
+}
+
+pub fn assemble(kvm: i32, fd: i32, move mem: fc.mem.GuestMemory, move vcpus: Vec<Vcpu>, move devices: Devices, paused: bool) -> Vm needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let tids: Vec<std.sync.Atomic<u32>> = []
+    for _ in vcpus { tids.push(std.sync.Atomic.new(0)) }
     Vm {
-        fd: vm, mem: m, vcpus, tty: fc.console.raw_mode()?, wake: fc.sys.new_event()?,
-        gate: Gate { paused: std.sync.Atomic.new(false), parked: std.sync.Atomic.new(0), tids },
+        kvm, fd, mem, vcpus, tty: fc.console.raw_mode()?, wake: fc.sys.new_event()?,
+        gate: Gate { paused: std.sync.Atomic.new(paused), parked: std.sync.Atomic.new(0), tids },
         devices: std.sync.Mutex.new(devices),
     }
+}
+
+/// Writes a fresh random generation ID.
+fn write_generation_id(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error, fc.mem.BadAddress } {
+    let id = m.window(fc.layout.VMGENID_ADDR, 16)?
+    if (fc.sys.Sys.getrandom(id.addr, 16, 0) ?? 0) != 16 { fail fc.sys.Error { what: "cannot make a VM generation ID" } }
+}
+
+/// Sets up the generation ID and the VM clock page (`struct vmclock_abi`) for a new guest.
+fn start_generation(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    try {
+        write_generation_id(m)?
+        let c = m.window(fc.layout.VMCLOCK_ADDR, 4096)?
+        c.put32(0, 0x4b4c4356)
+        c.put32(4, 4096)
+        c.put16(8, 1)
+        c.put8(10, 255) // no counter: only the disruption marker and generation are used
+        c.put64(24, 0x300)
+    } catch { fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small" }, fc.sys.Error { what } => fail fc.sys.Error { what } }
+}
+
+/// Marks a restored guest as a new generation, so that it reseeds its random numbers.
+pub fn renew_generation(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    try {
+        write_generation_id(m)?
+        let c = m.window(fc.layout.VMCLOCK_ADDR, 4096)?
+        c.put32(12, c.get32(12) | 1)
+        std.sync.fence(.SeqCst)
+        c.put64(16, c.get64(16).wrapping_add(1))
+        c.put64(104, c.get64(104).wrapping_add(1))
+        std.sync.fence(.SeqCst)
+        c.put32(12, c.get32(12).wrapping_add(1))
+    } catch { fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small" }, fc.sys.Error { what } => fail fc.sys.Error { what } }
 }
 
 /// Restores the terminal and ends the process, whatever the other tasks are doing.
@@ -352,8 +397,7 @@ fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, si
             // A driver may queue work before it goes live, as Linux's balloon does with its first
             // statistics buffer; that notification was ignored, so look at every queue now.
             let irq = false
-            let queues: u64 = match s.kind { .Block | .Entropy => 1, .Net => 2, .Balloon | .Vsock => 3 }
-            for q in 0..queues { if d.notify(s, m, q, std.perf.now_ns()) { irq = true } }
+            for q in 0..d.transport(s).queues.len() { if d.notify(s, m, q, std.perf.now_ns()) { irq = true } }
             irq
         },
         .Notify(q) => d.notify(s, m, q.to_u64(), std.perf.now_ns()),
@@ -398,4 +442,66 @@ pub fn Devices.notify(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, q: u64, no
             irq
         },
     }
+}
+
+fn Devices.transport(d: Devices, s: Slot) -> view fc.virtio.Transport {
+    match s.kind {
+        .Block => d.blocks[s.index].t,
+        .Net => d.nets[s.index].t,
+        .Balloon => d.balloons[s.index].t,
+        .Vsock => d.vsocks[s.index].t,
+        .Entropy => d.rngs[s.index].t,
+    }
+}
+
+pub fn Devices.save(d: Devices, mut out: Vec<u8>) {
+    d.uart.save(mut out)
+    d.keyboard.save(mut out)
+    for b in d.blocks { b.t.save(mut out); b.limiter.save(mut out) }
+    for n in d.nets { n.t.save(mut out); n.rx_limiter.save(mut out); n.tx_limiter.save(mut out) }
+    for b in d.balloons { b.save(mut out) }
+    for v in d.vsocks { v.t.save(mut out) }
+    for r in d.rngs { r.t.save(mut out); r.limiter.save(mut out) }
+}
+
+/// Restores freshly opened devices to where `save` found them.
+pub fn Devices.restore(mut d: Devices, mut r: fc.state.Reader, m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    d.uart.restore(mut r)?
+    d.keyboard.restore(mut r)?
+    for i in 0..d.blocks.len() {
+        // The file may have been replaced by one of another size.
+        let config = d.blocks[i].t.config.clone()
+        d.blocks[i].t.restore(mut r, m)?
+        if d.blocks[i].t.config != config { d.blocks[i].t.config = move config; d.blocks[i].t.mark_config() }
+        d.blocks[i].limiter.restore(mut r)?
+    }
+    for i in 0..d.nets.len() {
+        d.nets[i].t.restore(mut r, m)?
+        d.nets[i].rx_limiter.restore(mut r)?
+        d.nets[i].tx_limiter.restore(mut r)?
+        if d.nets[i].t.is_active() { d.nets[i].activate() }
+    }
+    for i in 0..d.balloons.len() { d.balloons[i].restore(mut r, m)? }
+    for i in 0..d.vsocks.len() { d.vsocks[i].t.restore(mut r, m)?; d.vsocks[i].announce_reset(m) }
+    for i in 0..d.rngs.len() { d.rngs[i].t.restore(mut r, m)?; d.rngs[i].limiter.restore(mut r)? }
+}
+
+/// Looks at every queue of a restored guest, whose last notifications may be lost, and raises
+/// whatever interrupts it had not taken, with those that announce the new generation.
+pub fn Vm.kick(vm: Vm) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let m = vm.mem
+    let pending = vm.devices.with { mut d =>
+        let out: Vec<u64> = []
+        for i in 0..d.slots.len() {
+            let s = d.slots[i]
+            let due = d.transport(s).irq_status != 0
+            for q in 0..d.transport(s).queues.len() { if d.notify(s, m, q, std.perf.now_ns()) { due = true } }
+            if due { out.push(i) }
+        }
+        out
+    }
+    for i in pending { vm.interrupt(i) }
+    fc.kvm.pulse(vm.fd, fc.layout.GSI_VMGENID)
+    fc.kvm.pulse(vm.fd, fc.layout.GSI_VMCLOCK)
+    fc.sys.signal_event(vm.wake)
 }

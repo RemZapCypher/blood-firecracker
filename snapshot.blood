@@ -1,0 +1,363 @@
+/// Saving a paused microVM and starting one from what was saved, from `persist.rs`,
+/// `arch/x86_64/{vm,vcpu,msr}.rs` and the devices' `persist.rs`.
+namespace fc.snapshot
+
+/// A KVM state struct: the ioctl that reads it, the one that writes it, and its size.
+const VM_PARTS: [(u64, u64, u64); 1] = [(0x8070ae9f, 0x4070aea0, 112)] // PIT
+
+/// A vCPU's, in the order KVM needs them written: SREGS before the LAPIC, whose base it holds.
+const VCPU_PARTS: [(u64, u64, u64); 6] = [
+    (0x8004ae98, 0x4004ae99, 4), // MP state; reading it first settles pending INITs and SIPIs
+    (0x8090ae81, 0x4090ae82, 144), // registers
+    (0x8138ae83, 0x4138ae84, 312), // special registers
+    (0x8188aea6, 0x4188aea7, 392), // XCRs
+    (0x8080aea1, 0x4080aea2, 128), // debug registers
+    (0x8400ae8e, 0x4400ae8f, 1024), // LAPIC
+]
+const GET_CLOCK: u64 = 0x8030ae7c
+const SET_CLOCK: u64 = 0x4030ae7b
+const GET_IRQCHIP: u64 = 0xc208ae62
+const SET_IRQCHIP: u64 = 0x8208ae63
+const GET_CPUID2: u64 = 0xc008ae91
+const GET_MSR_INDEX_LIST: u64 = 0xc004ae02
+const GET_MSRS: u64 = 0xc008ae88
+const GET_TSC_KHZ: u64 = 0xaea3
+const SET_TSC_KHZ: u64 = 0xaea2
+const GET_XSAVE: u64 = 0x9000aea4
+const GET_XSAVE2: u64 = 0x9000aecf
+const SET_XSAVE: u64 = 0x5000aea5
+const GET_EVENTS: u64 = 0x8040ae9f
+const SET_EVENTS: u64 = 0x4040aea0
+const GET_NESTED: u64 = 0xc080aebe
+const SET_NESTED: u64 = 0x4080aebf
+const GET_ONE_REG: u64 = 0x4010aeab
+const SET_ONE_REG: u64 = 0x4010aeac
+const REG_GUEST_SSP: u64 = 0x2030000300000000
+const CAP_XSAVE2: u64 = 208
+const CAP_NESTED: u64 = 157
+const CLOCK_REALTIME: u32 = 4
+
+// The KVM_VCPU_TSC_CTRL group's KVM_VCPU_TSC_OFFSET attribute; both are number 0.
+const SET_ATTR: u64 = 0x4018aee1
+const GET_ATTR: u64 = 0x4018aee2
+const HAS_ATTR: u64 = 0x4018aee3
+
+const MSR_TSC: u32 = 0x10
+const MSR_TSC_DEADLINE: u32 = 0x6e0
+
+/// The MSRs worth saving, as (first, count): `SERIALIZABLE_MSR_RANGES`.
+const SAVED_MSRS: [(u32, u32); 57] = [
+    (0x0, 2), (0x10, 1), (0x17, 1), (0x1b, 1), (0x2a, 1), (0x2c, 1), (0x34, 1), (0x3a, 2), (0x48, 2), (0x79, 1),
+    (0x8b, 1), (0x9e, 1), (0xcd, 2), (0xe2, 1), (0xe7, 2), (0xfe, 1), (0x11e, 1), (0x122, 1), (0x140, 1), (0x174, 3),
+    (0x179, 2), (0x198, 1), (0x1a0, 1), (0x1a4, 1), (0x1aa, 1), (0x1ad, 2), (0x1c4, 2), (0x1d9, 1), (0x1fc, 1), (0x200, 256),
+    (0x3fc, 3), (0x400, 128), (0x606, 1), (0x60a, 3), (0x610, 2), (0x613, 2), (0x618, 2), (0x61b, 2), (0x648, 5), (0x6e0, 1),
+    (0x800, 1024), (0xda0, 1), (0xc0000080, 1), (0xc0000081, 1), (0xc0000082, 1), (0xc0000083, 1), (0xc0000084, 1),
+    (0xc0000100, 1), (0xc0000101, 1), (0xc0000102, 1), (0xc0000103, 1), (0xc0010015, 1), (0xc001011f, 1), (0x4b564d00, 64),
+    (0x4b564d40, 64), (0x4b564d80, 64), (0x4b564dc0, 64),
+]
+
+/// One vCPU's place in time.
+@derive(Copy)
+pub struct Tsc { tsc: u64, deadline: Option<u64> }
+
+/// The clocks of a restored guest that has not run yet. KVM's own have moved on.
+pub struct Held { clock: u64, tscs: Vec<Tsc> }
+
+fn is_saved(msr: u32) -> bool {
+    for (first, count) in SAVED_MSRS { if msr >= first && msr - first < count { return true } }
+    false
+}
+
+/// Whether CPUID leaf `function`, index 0, has `bit` set in the register at `reg` of the entry.
+fn has_feature(cpuid: fc.sys.Raw, function: u32, reg: u64, bit: u32) -> bool needs { std.Unsafe } {
+    for i in 0..cpuid.get32(0).to_u64() {
+        let at = 8 + i * 40
+        if cpuid.get32(at) == function && cpuid.get32(at + 4) == 0 { return cpuid.get32(at + reg) >> bit & 1 != 0 }
+    }
+    false
+}
+
+fn has_shadow_stack(cpuid: fc.sys.Raw) -> bool needs { std.Unsafe } { has_feature(cpuid, 7, 20, 7) }
+fn has_vmx(cpuid: fc.sys.Raw) -> bool needs { std.Unsafe } { has_feature(cpuid, 1, 20, 5) }
+
+/// The MSRs to save for a guest with this CPUID.
+fn msrs_to_save(kvm: i32, cpuid: fc.sys.Raw) -> Vec<u32> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let list = fc.sys.alloc(16384)?
+    defer { let _ = fc.sys.Sys.munmap(list.addr, list.len) ?? -1 }
+    list.put32(0, 4000)
+    let _ = fc.sys.ioctl(kvm, GET_MSR_INDEX_LIST, list.addr, "cannot list MSRs")?
+    let out: Vec<u32> = []
+    for i in 0..list.get32(0).to_u64() { let m = list.get32(4 + i * 4); if is_saved(m) { out.push(m) } }
+    // KVM leaves these out of its list; what the guest's CPUID promises decides.
+    let extra: Vec<(u32, u32)> = []
+    if has_feature(cpuid, 1, 24, 12) {
+        extra.push((0x200, 16))
+        extra.push((0x250, 1))
+        extra.push((0x258, 2))
+        extra.push((0x268, 8))
+        extra.push((0x277, 1))
+        extra.push((0x2ff, 1))
+    }
+    if has_feature(cpuid, 1, 24, 7) { extra.push((0x400, 128)) }
+    if has_feature(cpuid, 7, 16, 14) { extra.push((0xd90, 1)) }
+    if has_shadow_stack(cpuid) || has_feature(cpuid, 7, 24, 20) { extra.push((0x6a0, 1)); extra.push((0x6a2, 1)) }
+    if has_shadow_stack(cpuid) { extra.push((0x6a4, 5)) }
+    if has_vmx(cpuid) { extra.push((0x480, 18)) }
+    for (first, count) in extra {
+        for m in first..first + count {
+            let known = false
+            for o in out { if o == m { known = true } }
+            if !known { out.push(m) }
+        }
+    }
+    out
+}
+
+fn part(mut out: Vec<u8>, fd: i32, buf: fc.sys.Raw, req: u64, size: u64) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let _ = fc.sys.ioctl(fd, req, buf.addr, "cannot read KVM state $req")?
+    fc.state.put_blob(mut out, buf.sub(0, size).to_vec())
+}
+
+fn restore_part(mut r: fc.state.Reader, fd: i32, buf: fc.sys.Raw, req: u64) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let b = r.blob()?
+    if b.len() > buf.len { fail fc.sys.Error { what: "invalid snapshot: oversized KVM state" } }
+    buf.put_bytes(0, b)
+    let _ = fc.sys.ioctl(fd, req, buf.addr, "cannot restore KVM state $req")?
+}
+
+fn save_vcpu(mut out: Vec<u8>, kvm: i32, vm: i32, fd: i32, held: Option<Tsc>, buf: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let cpuid = buf.sub(0, 16384)
+    cpuid.put32(0, 256)
+    let _ = fc.sys.ioctl(fd, GET_CPUID2, cpuid.addr, "cannot read CPUID")?
+    fc.state.put_blob(mut out, cpuid.sub(0, 8 + cpuid.get32(0).to_u64() * 40).to_vec())
+    let msrs = msrs_to_save(kvm, cpuid)?
+    let ssp = has_shadow_stack(cpuid)
+    let nested = has_vmx(cpuid)
+    out.push_u32_le(fc.sys.ioctl(fd, GET_TSC_KHZ, 0, "cannot read the TSC frequency")?.to_u32())
+    for (get, _, size) in VCPU_PARTS { part(mut out, fd, buf, get, size)? }
+    let xsave = fc.sys.ioctl(vm, fc.kvm.CHECK_EXTENSION, CAP_XSAVE2, "cannot query KVM")?.to_u64()
+    if xsave > buf.len { fail fc.sys.Error { what: "the XSAVE area is too large" } }
+    part(mut out, fd, buf, if xsave > 0 { GET_XSAVE2 } else { GET_XSAVE }, std.num.max(xsave, 4096))?
+
+    let values: Vec<(u32, u64)> = []
+    for m in msrs {
+        buf.put64(0, 1)
+        buf.put64(8, m.to_u64())
+        buf.put64(16, 0)
+        // KVM lists a few MSRs that this guest's configuration cannot read; they hold no state.
+        if (fc.sys.Sys.ioctl(fd, GET_MSRS, buf.addr) ?? 0) == 1 { values.push((m, buf.get64(16))) }
+    }
+    let tsc: u64 = 0
+    for (m, v) in values { if m == MSR_TSC { tsc = v } }
+    let deadline: Option<u64> = .None
+    if held is .Some(h) { tsc = h.tsc; deadline = h.deadline }
+    out.push_u64_le(tsc)
+    out.push_u32_le(values.len().to_u32())
+    for (m, v) in values {
+        out.push_u32_le(m)
+        // A deadline that has just fired reads as 0; rearm it, or the guest may lose a timer tick.
+        let due = deadline ?? v
+        out.push_u64_le(if m == MSR_TSC { tsc } else if m != MSR_TSC_DEADLINE { v } else if due == 0 { tsc } else { due })
+    }
+
+    fc.state.put_flag(mut out, ssp)
+    if ssp {
+        buf.put64(0, REG_GUEST_SSP)
+        buf.put64(8, buf.addr + 16)
+        let _ = fc.sys.ioctl(fd, GET_ONE_REG, buf.addr, "cannot read the shadow stack pointer")?
+        out.push_u64_le(buf.get64(16))
+    }
+    let room = fc.sys.ioctl(vm, fc.kvm.CHECK_EXTENSION, CAP_NESTED, "cannot query KVM")?.to_u64()
+    let has_nested = nested && room >= 128 && room <= buf.len
+    fc.state.put_flag(mut out, has_nested)
+    if has_nested {
+        buf.put64(0, room << 32)
+        let _ = fc.sys.ioctl(fd, GET_NESTED, buf.addr, "cannot read nested state")?
+        fc.state.put_blob(mut out, buf.sub(0, std.num.min(buf.get32(4).to_u64(), room)).to_vec())
+    }
+    part(mut out, fd, buf, GET_EVENTS, 64)?
+}
+
+fn set_msr(fd: i32, buf: fc.sys.Raw, msr: u32, value: u64) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    buf.put64(0, 1)
+    buf.put64(8, msr.to_u64())
+    buf.put64(16, value)
+    if fc.sys.ioctl(fd, fc.kvm.SET_MSRS, buf.addr, "cannot set an MSR")? != 1 {
+        fail fc.sys.Error { what: "this host refuses the snapshot's value of MSR $msr" }
+    }
+}
+
+/// Restores a vCPU; answers its place in time.
+fn restore_vcpu(mut r: fc.state.Reader, fd: i32, buf: fc.sys.Raw) -> Tsc needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    restore_part(mut r, fd, buf, fc.kvm.SET_CPUID2)?
+    let khz = r.u32()?
+    let own = fc.sys.ioctl(fd, GET_TSC_KHZ, 0, "cannot read the TSC frequency")?.to_u32()
+    // Within 250 ppm the guest's own clock discipline copes.
+    let apart = std.num.max(khz, own) - std.num.min(khz, own)
+    if apart.to_u64() * 4000 > khz.to_u64() { let _ = fc.sys.ioctl(fd, SET_TSC_KHZ, khz.to_u64(), "cannot scale the TSC")? }
+    // The XSAVE area goes in before the LAPIC and MSRs, but nothing depends on its order.
+    for (_, set, _) in VCPU_PARTS { restore_part(mut r, fd, buf, set)? }
+    restore_part(mut r, fd, buf, SET_XSAVE)?
+    let tsc = r.u64()?
+    let deadline: Option<u64> = .None
+    for _ in 0..r.u32()? {
+        let msr = r.u32()?
+        let value = r.u64()?
+        // KVM arms the timer against the TSC as it is at the write, so the deadline goes last.
+        if msr == MSR_TSC_DEADLINE { deadline = .Some(value) } else { set_msr(fd, buf, msr, value)? }
+    }
+    if deadline is .Some(v) { set_msr(fd, buf, MSR_TSC_DEADLINE, v)? }
+    let ssp: Option<u64> = .None
+    if r.flag()? { ssp = .Some(r.u64()?) }
+    if r.flag()? { restore_part(mut r, fd, buf, SET_NESTED)? }
+    if ssp is .Some(v) {
+        buf.put64(0, REG_GUEST_SSP)
+        buf.put64(8, buf.addr + 16)
+        buf.put64(16, v)
+        let _ = fc.sys.ioctl(fd, SET_ONE_REG, buf.addr, "cannot set the shadow stack pointer")?
+    }
+    restore_part(mut r, fd, buf, SET_EVENTS)?
+    Tsc { tsc, deadline }
+}
+
+/// Saves the paused microVM: its state to `path`, its memory to `memory`.
+pub fn create(vm: fc.vmm.Vm, c: fc.config.Config, path: str, memory: str, diff: bool, sync: bool) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let buf = fc.sys.alloc(262144)?
+    defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
+    let out = fc.state.start()
+    fc.state.put_blob(mut out, std.bytes.of_str(c.json()))
+    let clock: Option<u64> = .None
+    let tscs: Vec<Tsc> = []
+    vm.devices.with { mut d => if d.held is .Some(h) { clock = .Some(h.clock); tscs = h.tscs.clone() } }
+    for i in 0..vm.vcpus.len() {
+        save_vcpu(mut out, vm.kvm, vm.fd, vm.vcpus[i].fd, if i < tscs.len() { .Some(tscs[i]) } else { .None }, buf)?
+    }
+    for (get, _, size) in VM_PARTS { part(mut out, vm.fd, buf, get, size)? }
+    let _ = fc.sys.ioctl(vm.fd, GET_CLOCK, buf.addr, "cannot read the guest's clock")?
+    if clock is .Some(ns) { buf.put64(0, ns) }
+    fc.state.put_blob(mut out, buf.sub(0, 48).to_vec())
+    for chip in 0..3 {
+        buf.put64(0, chip)
+        part(mut out, vm.fd, buf, GET_IRQCHIP, 520)?
+    }
+    vm.devices.with { mut d => d.save(mut out) }
+    let sum = fc.state.crc64(out)
+    out.push_u64_le(sum)
+
+    let fd = fc.sys.open(path, fc.sys.O_RDWR | fc.sys.O_CREAT | fc.sys.O_TRUNC)?
+    defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
+    let file = fc.sys.alloc(out.len())?
+    defer { let _ = fc.sys.Sys.munmap(file.addr, file.len) ?? -1 }
+    file.put_bytes(0, out)
+    if !fc.sys.write_exact(fd, file, 0) { fail fc.sys.Error { what: "cannot write snapshot file $path" } }
+    if sync { let _ = fc.sys.Sys.fsync(fd) ?? -1 }
+    vm.mem.save(vm.fd, memory, diff, sync)?
+}
+
+/// What to change between the saved microVM and the one started from it.
+pub struct Load {
+    path: str, memory: str, uffd: bool = false, track: bool = false, realtime: bool = false,
+    taps: Vec<(str, str)>, drives: Vec<(str, str)>, vsock: Option<str> = .None,
+}
+
+/// Starts a microVM from a snapshot, paused, and puts its configuration in `c`.
+pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    let fd = fc.sys.open(l.path, fc.sys.O_RDONLY)?
+    defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
+    let size = fc.sys.file_size(fd)?
+    if size == 0 || size > 67108864 { fail fc.sys.Error { what: "invalid snapshot: its size is $size bytes" } }
+    let file = fc.sys.alloc(size)?
+    defer { let _ = fc.sys.Sys.munmap(file.addr, file.len) ?? -1 }
+    if !fc.sys.read_exact(fd, file, 0) { fail fc.sys.Error { what: "cannot read ${l.path}" } }
+    let r = fc.state.open(file.to_vec())?
+    let text = r.blob()?
+    let next = fc.config.parse(std.bytes.to_str(text) ?? "", c.id)?
+    next.metadata = c.metadata.clone()
+    next.mmds_limit = c.mmds_limit
+    next.track_dirty = l.track
+    for (id, tap) in l.taps { next.retarget_iface(id, tap)? }
+    for (id, path) in l.drives { next.retarget_drive(id, path)? }
+    if l.vsock is .Some(path) {
+        let .Some(v) = next.vsock else { fail fc.sys.Error { what: "the snapshot has no vsock device to override" } }
+        next.vsock = .Some(fc.config.VsockConfig { cid: v.cid, path: path.clone() })
+    }
+
+    let bytes = next.mem_mib << 20
+    let m = if l.uffd { fc.mem.GuestMemory.allocate(bytes, l.track)? } else { fc.mem.GuestMemory.from_snapshot(bytes, l.memory, l.track)? }
+    if l.uffd { m.share_faults(l.memory)? }
+    let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
+    let vm = fc.vmm.setup_vm(kvm)?
+    fc.vmm.attach_memory(vm, m)?
+    let devices = fc.vmm.new_devices(next)?
+    let vcpus = fc.vmm.new_vcpus(kvm, vm, next.vcpus)?
+    let buf = fc.sys.alloc(262144)?
+    defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
+    let tscs: Vec<Tsc> = []
+    for v in vcpus { tscs.push(restore_vcpu(mut r, v.fd, buf)?) }
+    for (_, set, _) in VM_PARTS { restore_part(mut r, vm, buf, set)? }
+    let clock = r.blob()?
+    if clock.len() != 48 { fail fc.sys.Error { what: "invalid snapshot: bad clock" } }
+    if l.realtime {
+        if std.bytes.load_u32_le(clock, 8) & CLOCK_REALTIME == 0 { fail fc.sys.Error { what: "the snapshot has no wall clock time" } }
+        // Let the guest's clock jump over the time it was away.
+        let _ = rewind_tscs(vcpus, tscs, buf)?
+        buf.put_bytes(0, clock)
+        buf.put32(8, CLOCK_REALTIME)
+        let _ = fc.sys.ioctl(vm, SET_CLOCK, buf.addr, "cannot set the guest's clock")?
+    }
+    for _ in 0..3 { restore_part(mut r, vm, buf, SET_IRQCHIP)? }
+    devices.restore(mut r, m)?
+    devices.restored = true
+    if !l.realtime { devices.held = .Some(Held { clock: std.bytes.load_u64_le(clock, 0), tscs }) }
+    fc.vmm.renew_generation(m)?
+    c = move next
+    fc.vmm.assemble(kvm, vm, move m, move vcpus, move devices, true)?
+}
+
+/// Moves every vCPU's TSC back to its saved value and arms its timer from there. Answers how long
+/// the guest's time had been running when the last one was done.
+fn rewind_tscs(vcpus: Vec<fc.vmm.Vcpu>, saved: Vec<Tsc>, buf: fc.sys.Raw) -> u64 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    // struct kvm_device_attr at 0 names the TSC offset, held at 64.
+    for i in 0..4 { buf.put64(i * 8, 0) }
+    buf.put64(16, buf.addr + 64)
+    let by_offset = (fc.sys.Sys.ioctl(vcpus[0].fd, HAS_ATTR, buf.addr) ?? -1) == 0
+    let since: u64 = 0
+    for i in 0..saved.len() {
+        let fd = vcpus[i].fd
+        let want = saved[i].tsc
+        if by_offset {
+            // The first vCPU goes back; the others share its offset, so that all run on one TSC.
+            if i == 0 {
+                let msr = buf.sub(128, 64)
+                msr.put64(0, 1)
+                msr.put64(8, MSR_TSC.to_u64())
+                let _ = fc.sys.ioctl(fd, GET_MSRS, msr.addr, "cannot read the TSC")?
+                let ahead = msr.get64(16).wrapping_sub(want)
+                let _ = fc.sys.ioctl(fd, GET_ATTR, buf.addr, "cannot read the TSC offset")?
+                buf.put64(64, buf.get64(64).wrapping_sub(ahead))
+            }
+            let _ = fc.sys.ioctl(fd, SET_ATTR, buf.addr, "cannot set the TSC offset")?
+        } else {
+            // KVM takes a write within a second of the running TSC as a request to synchronize
+            // the vCPUs and ignores its value, so the first one moves far away first.
+            if i == 0 { set_msr(fd, buf.sub(128, 64), MSR_TSC, want.wrapping_add(1 << 62))? }
+            set_msr(fd, buf.sub(128, 64), MSR_TSC, want)?
+        }
+        if i == 0 { since = std.perf.now_ns() }
+        if saved[i].deadline is .Some(d) { set_msr(fd, buf.sub(128, 64), MSR_TSC_DEADLINE, d)? }
+    }
+    std.perf.now_ns() - since
+}
+
+/// Sets the guest's clocks to where the snapshot left them, just before it first runs: they
+/// advance from the moment they are set, even while the guest is paused.
+pub fn start_clocks(vm: fc.vmm.Vm) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let held = vm.devices.with { mut d => std.mem.replace(mut d.held, .None) }
+    let .Some(h) = held else { return }
+    let buf = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
+    let ahead = rewind_tscs(vm.vcpus, h.tscs, buf)?
+    for i in 0..6 { buf.put64(i * 8, 0) }
+    buf.put64(0, h.clock.wrapping_add(ahead))
+    let _ = fc.sys.ioctl(vm.fd, SET_CLOCK, buf.addr, "cannot set the guest's clock")?
+}

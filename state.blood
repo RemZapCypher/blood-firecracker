@@ -1,0 +1,61 @@
+/// The byte stream a snapshot's state file is made of: little-endian integers and length-prefixed
+/// blobs between a magic number and a CRC-64. It is this program's own format, not Firecracker's.
+namespace fc.state
+
+const MAGIC: u64 = 0x31504e53424c4246 // "FBLBSNP1"
+
+pub struct Reader { data: Vec<u8>, at: u64 }
+
+fn bad(why: str) -> fc.sys.Error { fc.sys.Error { what: "invalid snapshot: $why" } }
+
+pub fn start() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(MAGIC)
+    out
+}
+
+/// The CRC-64/XZ of `data`.
+pub fn crc64(data: [u8]) -> u64 {
+    let table: Vec<u64> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        let c = i
+        for _ in 0..8 { c = if c & 1 != 0 { (c >> 1) ^ 0xc96c5795d7870f42 } else { c >> 1 } }
+        table.push(c)
+    }
+    let crc = std.u64.MAX
+    for b in data { crc = table[(crc ^ b.to_u64()) & 0xff] ^ (crc >> 8) }
+    crc ^ std.u64.MAX
+}
+
+pub fn put_blob(mut out: Vec<u8>, b: [u8]) {
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+/// Checks a finished stream and starts reading it.
+pub fn open(move data: Vec<u8>) -> Reader fails { fc.sys.Error } {
+    if data.len() < 16 { fail bad("the file is too short") }
+    let end = data.len() - 8
+    if std.bytes.load_u64_le(data, 0) != MAGIC { fail bad("this is not a snapshot of this program") }
+    if std.bytes.load_u64_le(data, end) != crc64(data[0..end]) { fail bad("the checksum does not match") }
+    data.truncate(end)
+    Reader { data, at: 8 }
+}
+
+fn Reader.take(mut r: Reader, n: u64) -> u64 fails { fc.sys.Error } {
+    if n > r.data.len() - r.at { fail bad("it ends early") }
+    r.at += n
+    r.at - n
+}
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { fc.sys.Error } { let at = r.take(4)?; std.bytes.load_u32_le(r.data, at) }
+pub fn Reader.u64(mut r: Reader) -> u64 fails { fc.sys.Error } { let at = r.take(8)?; std.bytes.load_u64_le(r.data, at) }
+pub fn Reader.flag(mut r: Reader) -> bool fails { fc.sys.Error } { r.u32()? != 0 }
+
+pub fn Reader.blob(mut r: Reader) -> Vec<u8> fails { fc.sys.Error } {
+    let n = r.u32()?.to_u64()
+    let at = r.take(n)?
+    r.data[at..at + n].to_vec()
+}
+
+pub fn put_flag(mut out: Vec<u8>, v: bool) { out.push_u32_le(if v { 1 } else { 0 }) }

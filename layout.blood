@@ -14,6 +14,9 @@ pub const CMDLINE_START: u64 = 0x20000
 pub const CMDLINE_MAX_SIZE: u64 = 2048
 /// Tables the VMM builds (MP table, ACPI) go here, in memory the guest is told is reserved.
 pub const SYSTEM_MEM_START: u64 = 0x9fc00
+/// The last pages of that memory, clear of the tables.
+pub const VMCLOCK_ADDR: u64 = 0xde000
+pub const VMGENID_ADDR: u64 = 0xdfff0
 pub const RSDP_ADDR: u64 = 0xe0000
 pub const SYSTEM_MEM_SIZE: u64 = 0x40400
 pub const HIMEM_START: u64 = 0x100000
@@ -33,6 +36,9 @@ pub const PAST_MMIO64: u64 = 0x8000000000
 pub const GSI_KBD: u32 = 1
 pub const GSI_COM1: u32 = 4
 pub const GSI_LEGACY_START: u32 = 5
+/// The last two interrupt lines belong to the VM generation ID and the VM clock.
+pub const GSI_VMGENID: u32 = 22
+pub const GSI_VMCLOCK: u32 = 23
 pub const GSI_LEGACY_END: u32 = 23
 
 @derive(Copy, Eq, Show)

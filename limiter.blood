@@ -51,3 +51,17 @@ pub fn Limiter.consume(mut l: Limiter, bytes: u64, now: u64) -> bool {
     l.bandwidth.spend(bytes)
     true
 }
+
+pub fn Limiter.save(l: Limiter, mut out: Vec<u8>) {
+    for v in [l.bandwidth.tokens, l.bandwidth.burst, l.ops.tokens, l.ops.burst] { out.push_u64_le(v) }
+    fc.state.put_flag(mut out, l.blocked)
+}
+
+/// Restores the tokens left; the limits themselves come from the configuration.
+pub fn Limiter.restore(mut l: Limiter, mut r: fc.state.Reader) fails { fc.sys.Error } {
+    l.bandwidth.tokens = std.num.min(r.u64()?, l.bandwidth.size)
+    l.bandwidth.burst = r.u64()?
+    l.ops.tokens = std.num.min(r.u64()?, l.ops.size)
+    l.ops.burst = r.u64()?
+    l.blocked = r.flag()?
+}

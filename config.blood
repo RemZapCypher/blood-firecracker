@@ -34,6 +34,7 @@ pub struct Config {
     vcpus: u64 = 1,
     mem_mib: u64 = 128,
     smt: bool = false,
+    track_dirty: bool = false,
 }
 
 const NOT_YET: [str; 6] = [
@@ -45,7 +46,7 @@ fn invalid(what: str) -> fc.sys.Error { fc.sys.Error { what: what.clone() } }
 pub fn new(id: str) -> Config { Config { id: id.clone(), drives: [], ifaces: [] } }
 
 /// Refuses a field outside `names`, as serde's `deny_unknown_fields` does.
-fn known(c: std.json.Cursor, names: [str]) fails { std.json.Bad, fc.sys.Error } {
+pub fn known(c: std.json.Cursor, names: [str]) fails { std.json.Bad, fc.sys.Error } {
     let it = c
     while it.next_field()? is .Some(f) {
         let found = false
@@ -151,12 +152,13 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
     let vcpus = c.vcpus
     let mem = c.mem_mib
     let smt = if whole { false } else { c.smt }
+    let track = if whole { false } else { c.track_dirty }
     let given = false
     if whole || j.opt_field("vcpu_count")? is .Some(_) { vcpus = j.field("vcpu_count")?.as_u64()?; given = true }
     if whole || j.opt_field("mem_size_mib")? is .Some(_) { mem = j.field("mem_size_mib")?.as_u64()?; given = true }
     if j.opt_bool("smt")? is .Some(b) { smt = b; given = true }
     if j.opt_bool("track_dirty_pages")? is .Some(b) {
-        if b { fail invalid("track_dirty_pages is not supported yet") }
+        track = b
         given = true
     }
     for name in ["huge_pages", "cpu_template"] {
@@ -176,6 +178,19 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
     c.vcpus = vcpus
     c.mem_mib = mem
     c.smt = smt
+    c.track_dirty = track
+}
+
+/// Points a restored drive at another file.
+pub fn Config.retarget_drive(mut c: Config, id: str, path: str) fails { fc.sys.Error } {
+    for i in 0..c.drives.len() { if c.drives[i].id == id { c.drives[i].path = path.clone(); return } }
+    fail invalid("the snapshot has no drive $id to override")
+}
+
+/// Points a restored interface at another TAP.
+pub fn Config.retarget_iface(mut c: Config, id: str, tap: str) fails { fc.sys.Error } {
+    for i in 0..c.ifaces.len() { if c.ifaces[i].id == id { c.ifaces[i].tap = tap.clone(); return } }
+    fail invalid("the snapshot has no network interface $id to override")
 }
 
 fn read_rate(j: std.json.Cursor) -> Rate fails { std.json.Bad, fc.sys.Error } {
@@ -221,7 +236,7 @@ pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
     }
     let root = d.root
     if at < c.drives.len() { c.drives[at] = move d } else {
-        if c.device_count() >= 19 { fail invalid("too many devices: at most 19") }
+        if c.device_count() >= 17 { fail invalid("too many devices: at most 17") }
         c.drives.push(move d)
     }
     // The root drive goes first, so that the guest calls it vda.
@@ -272,7 +287,7 @@ pub fn Config.put_iface(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
         }
     }
     for i in 0..c.ifaces.len() { if c.ifaces[i].id == n.id { c.ifaces[i] = move n; return } }
-    if c.device_count() >= 19 { fail invalid("too many devices: at most 19") }
+    if c.device_count() >= 17 { fail invalid("too many devices: at most 17") }
     c.ifaces.push(move n)
 }
 
@@ -345,7 +360,7 @@ fn Rates.json(r: Rates) -> str {
 }
 
 pub fn Config.machine_json(c: Config) -> str {
-    "{\"vcpu_count\":${c.vcpus},\"mem_size_mib\":${c.mem_mib},\"smt\":${c.smt},\"track_dirty_pages\":false,\"huge_pages\":\"None\"}"
+    "{\"vcpu_count\":${c.vcpus},\"mem_size_mib\":${c.mem_mib},\"smt\":${c.smt},\"track_dirty_pages\":${c.track_dirty},\"huge_pages\":\"None\"}"
 }
 
 pub fn BalloonConfig.json(b: BalloonConfig) -> str {

@@ -6,6 +6,6 @@ Package {
         symbols: ["ioctl", "mmap", "open", "close", "pread", "pwrite", "read", "write", "poll", "lseek",
             "fdatasync", "readv", "writev", "memcpy", "getrandom", "madvise", "eventfd", "socket", "bind",
             "connect", "listen", "accept4", "send", "usleep", "gettid", "getpid", "tgkill", "pthread_sigmask",
-            "sigtimedwait", "tcgetattr", "tcsetattr", "_exit"]
+            "sigtimedwait", "sendmsg", "munmap", "mincore", "ftruncate", "fsync", "tcgetattr", "tcsetattr", "_exit"]
     }
 }

@@ -16,7 +16,7 @@ pub struct Kernel {
 fn bad(what: str) -> fc.sys.Error { fc.sys.Error { what: "invalid kernel image: $what" } }
 
 /// Reads `len` file bytes at `off` straight into guest memory at `gpa`.
-fn read_to_guest(m: fc.mem.GuestMemory, fd: i32, off: u64, gpa: u64, len: u64) needs { fc.sys.Sys } fails { fc.sys.Error } {
+fn read_to_guest(m: fc.mem.GuestMemory, fd: i32, off: u64, gpa: u64, len: u64) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let dst = try { m.window(gpa, len)? } catch {
         fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "$len bytes at $gpa do not fit in guest memory" },
     }
@@ -99,7 +99,7 @@ fn load_bzimage(m: fc.mem.GuestMemory, fd: i32, head: fc.sys.Raw) -> Kernel need
 }
 
 /// Loads the initrd at the top of low memory, page-aligned.
-pub fn load_initrd(m: fc.mem.GuestMemory, path: str) -> fc.layout.Range needs { fc.sys.Sys } fails { fc.sys.Error } {
+pub fn load_initrd(m: fc.mem.GuestMemory, path: str) -> fc.layout.Range needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
     let size = fc.sys.file_size(fd)?
     let low = m.regions[0].host.len

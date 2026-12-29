@@ -138,3 +138,27 @@ pub fn Keyboard.write(mut k: Keyboard, offset: u64, v: u8) -> KeyEffect {
     k.reply(0xfa)
     k.irq()
 }
+
+pub fn Uart.save(u: Uart, mut out: Vec<u8>) {
+    fc.state.put_blob(mut out, [u.ier, u.lcr, u.mcr, u.scr, u.dll, u.dlm, if u.thr_pending { 1 } else { 0 }])
+    fc.state.put_blob(mut out, u.rx)
+}
+
+pub fn Uart.restore(mut u: Uart, mut r: fc.state.Reader) fails { fc.sys.Error } {
+    let b = r.blob()?
+    let rx = r.blob()?
+    if b.len() != 7 || rx.len() > FIFO { fail fc.sys.Error { what: "invalid snapshot: bad serial port" } }
+    u = Uart { ier: b[0], lcr: b[1], mcr: b[2], scr: b[3], dll: b[4], dlm: b[5], thr_pending: b[6] != 0, rx }
+}
+
+pub fn Keyboard.save(k: Keyboard, mut out: Vec<u8>) {
+    fc.state.put_blob(mut out, [k.status, k.control, k.outp, k.cmd])
+    fc.state.put_blob(mut out, k.buf)
+}
+
+pub fn Keyboard.restore(mut k: Keyboard, mut r: fc.state.Reader) fails { fc.sys.Error } {
+    let b = r.blob()?
+    let buf = r.blob()?
+    if b.len() != 4 || buf.len() > 16 { fail fc.sys.Error { what: "invalid snapshot: bad keyboard controller" } }
+    k = Keyboard { status: b[0], control: b[1], outp: b[2], cmd: b[3], buf }
+}

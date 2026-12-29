@@ -22,6 +22,7 @@ pub const GET_LAPIC: u64 = 0x8400AE8E
 pub const SET_LAPIC: u64 = 0x4400AE8F
 pub const SET_SIGNAL_MASK: u64 = 0x4004AE8B
 pub const KVMCLOCK_CTRL: u64 = 0xAEAD
+pub const GET_DIRTY_LOG: u64 = 0x4010AE42
 pub const SET_CPUID2: u64 = 0x4008AE90
 pub const ENABLE_CAP: u64 = 0x4068AEA3
 

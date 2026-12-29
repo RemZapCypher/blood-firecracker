@@ -185,7 +185,63 @@ pub fn dsdt_body(slots: Vec<MmioSlot>) -> Vec<u8> {
     ps2.push_bytes([0, 0xa4, 0x0a, 0x0f])
     aml_name(mut ps2, "_CRS", aml_resources(ps2_res))
     aml_device(mut out, "PS2_", ps2)
+    generation_devices(mut out)
     out
+}
+
+/// `If (Arg0 == gsi) { Notify (\\_SB_.name, 0x80) }`
+fn aml_notify_on(mut out: Vec<u8>, gsi: u32, name: str) {
+    let b: Vec<u8> = [0x93, 0x68, 0x0a, gsi.to_u8(), 0x86, 0x5c, 0x2e]
+    b.push_bytes(b"_SB_")
+    b.push_bytes(std.bytes.of_str(name))
+    b.push_bytes([0x0a, 0x80])
+    out.push(0xa0)
+    out.push_bytes(with_pkg_length(b))
+}
+
+/// The VM generation ID and the VM clock, which tell a guest it was restored from a snapshot, and
+/// the event device that delivers their interrupts.
+fn generation_devices(mut out: Vec<u8>) {
+    let gen: Vec<u8> = []
+    aml_name(mut gen, "_HID", aml_str("VMGENCTR"))
+    aml_name(mut gen, "_CID", aml_str("VM_Gen_Counter"))
+    aml_name(mut gen, "_DDN", aml_str("VM_Gen_Counter"))
+    let pair: Vec<u8> = [2]
+    pair.push_bytes(aml_u32(fc.layout.VMGENID_ADDR.to_u32()))
+    pair.push_bytes(aml_u32(0))
+    let package: Vec<u8> = [0x12]
+    package.push_bytes(with_pkg_length(pair))
+    aml_name(mut gen, "ADDR", package)
+    aml_device(mut out, "VGEN", gen)
+
+    let clock: Vec<u8> = []
+    aml_name(mut clock, "_HID", aml_str("AMZNC10C"))
+    aml_name(mut clock, "_CID", aml_str("VMCLOCK"))
+    aml_name(mut clock, "_DDN", aml_str("VMCLOCK"))
+    clock.push_bytes([0x14, 9])
+    clock.push_bytes(b"_STA")
+    clock.push_bytes([0, 0xa4, 0x0a, 0x0f])
+    // A fixed, cacheable, read-only memory range: a DWord address space descriptor.
+    let range: Vec<u8> = [0x87, 23, 0, 0, 0x0c, 2]
+    for v in [0u32, fc.layout.VMCLOCK_ADDR.to_u32(), fc.layout.VMCLOCK_ADDR.to_u32() + 0xfff, 0, 0x1000] { range.push_u32_le(v) }
+    aml_name(mut clock, "_CRS", aml_resources(range))
+    aml_device(mut out, "VCLK", clock)
+
+    let events: Vec<u8> = []
+    aml_name(mut events, "_HID", aml_str("ACPI0013"))
+    let lines: Vec<u8> = []
+    res_interrupt(mut lines, fc.layout.GSI_VMGENID)
+    res_interrupt(mut lines, fc.layout.GSI_VMCLOCK)
+    aml_name(mut events, "_CRS", aml_resources(lines))
+    // Method (_EVT, 1, Serialized)
+    let method: Vec<u8> = []
+    method.push_bytes(b"_EVT")
+    method.push(9)
+    aml_notify_on(mut method, fc.layout.GSI_VMGENID, "VGEN")
+    aml_notify_on(mut method, fc.layout.GSI_VMCLOCK, "VCLK")
+    events.push(0x14)
+    events.push_bytes(with_pkg_length(method))
+    aml_device(mut out, "GED_", events)
 }
 
 // --- ACPI ---

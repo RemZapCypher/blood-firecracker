@@ -4,6 +4,8 @@ namespace fc.sys
 
 pub const O_RDONLY: i32 = 0
 pub const O_RDWR: i32 = 2
+pub const O_CREAT: i32 = 64
+pub const O_TRUNC: i32 = 512
 pub const O_CLOEXEC: i32 = 524288
 pub const PROT_RW: i32 = 3
 pub const MAP_SHARED: i32 = 1
@@ -40,6 +42,11 @@ pub shareable extern service Sys {
     fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
     fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
     fn send(fd: i32, buf: u64, n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn munmap(addr: u64, len: u64) -> i32 fails { std.os.Errno } = "munmap"
+    fn mincore(addr: u64, len: u64, out: u64) -> i32 fails { std.os.Errno } = "mincore"
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
     fn usleep(us: u32) -> i32 = "usleep"
     fn gettid() -> i32 = "gettid"
     fn getpid() -> i32 = "getpid"
@@ -119,10 +126,10 @@ pub fn alloc(len: u64) -> Raw needs { Sys } fails { Error } {
     Raw { addr, len }
 }
 
-/// Opens `path`, naming it in the failure.
+/// Opens `path`, naming it in the failure. A file it creates is readable by all, writable by us.
 pub fn open(path: str, flags: i32) -> i32 needs { Sys } fails { Error } {
     try {
-        provide { std.mem.Arena } { Sys.open(std.ffi.CStr.from_str(path)?, flags | O_CLOEXEC, 0)? }
+        provide { std.mem.Arena } { Sys.open(std.ffi.CStr.from_str(path)?, flags | O_CLOEXEC, 420)? }
     } catch {
         std.os.Errno { code } => fail Error { what: "cannot open $path: ${std.os.Errno { code }.message()}" },
         std.Malformed { .. } => fail Error { what: "path $path contains a NUL byte" },
