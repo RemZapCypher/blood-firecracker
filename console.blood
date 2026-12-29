@@ -22,7 +22,7 @@ pub fn Saved.restore(s: Saved) needs { fc.sys.Sys } {
     if s.termios is .Some(t) { let _ = fc.sys.Sys.tcsetattr(0, 0, t.addr) ?? -1 }
 }
 
-/// Writes one guest console byte.
-pub fn put(b: u8) needs { fc.sys.Sys } { let _ = fc.sys.Sys.write(1, [b]) ?? -1 }
+/// Writes one guest console byte; answers whether it got there.
+pub fn put(fd: i32, b: u8) -> bool needs { fc.sys.Sys } { (fc.sys.Sys.write(fd, [b]) ?? -1) == 1 }
 
 pub fn log(s: str) needs { fc.sys.Sys } { let _ = fc.sys.Sys.write(2, std.bytes.of_str("firecracker: $s\n")) ?? -1 }

@@ -35,15 +35,19 @@ pub struct Config {
     mem_mib: u64 = 128,
     smt: bool = false,
     track_dirty: bool = false,
+    /// Not part of the guest: a snapshot does not carry these.
+    log: fc.log.Log = fc.log.Log {},
+    metrics: fc.metrics.Metrics = fc.metrics.Metrics {},
+    serial_fd: i32 = 1, serial_rate: Rate = Rate {},
+    /// When the boot timer started, in wall and CPU microseconds.
+    boot_timer: Option<(u64, u64)> = .None,
 }
 
-const NOT_YET: [str; 6] = [
-    "cpu-config", "logger", "metrics", "memory-hotplug", "pmem", "device-passthrough",
-]
+const NOT_YET: [str; 4] = ["cpu-config", "memory-hotplug", "pmem", "device-passthrough"]
 
 fn invalid(what: str) -> fc.sys.Error { fc.sys.Error { what: what.clone() } }
 
-pub fn new(id: str) -> Config { Config { id: id.clone(), drives: [], ifaces: [] } }
+pub fn new(id: str) -> Config { Config { id: id.clone(), drives: [], ifaces: [], log: fc.log.Log { id: id.clone() } } }
 
 /// Refuses a field outside `names`, as serde's `deny_unknown_fields` does.
 pub fn known(c: std.json.Cursor, names: [str]) fails { std.json.Bad, fc.sys.Error } {
@@ -66,16 +70,21 @@ fn is_id(id: str) -> bool {
 }
 
 /// Reads a whole `--config-file`.
-pub fn parse(text: str, id: str) -> Config fails { fc.sys.Error } {
+pub fn parse(text: str, id: str) -> Config needs { fc.sys.Sys } fails { fc.sys.Error } {
     let out = new(id)
-    try { out.read(std.json.Cursor.new(std.bytes.of_str(text)))? } catch {
-        std.json.Bad { .. } => fail invalid("malformed JSON, or a field that is missing or has the wrong type"),
-        fc.sys.Error { what } => fail fc.sys.Error { what },
-    }
+    out.load(text)?
     out
 }
 
-fn Config.read(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+/// Reads a whole configuration over the defaults in `c`.
+pub fn Config.load(mut c: Config, text: str) needs { fc.sys.Sys } fails { fc.sys.Error } {
+    try { c.read(std.json.Cursor.new(std.bytes.of_str(text)))? } catch {
+        std.json.Bad { .. } => fail invalid("malformed JSON, or a field that is missing or has the wrong type"),
+        fc.sys.Error { what } => fail fc.sys.Error { what },
+    }
+}
+
+fn Config.read(mut c: Config, j: std.json.Cursor) needs { fc.sys.Sys } fails { std.json.Bad, fc.sys.Error } {
     for name in NOT_YET {
         if j.opt_field(name)? is .Some(section) {
             if section.raw()?.len() > 2 { fail invalid("section $name is not supported yet") }
@@ -83,6 +92,8 @@ fn Config.read(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.E
     }
     known(j, ["boot-source", "drives", "machine-config", "network-interfaces", "vsock", "balloon", "entropy",
         "cpu-config", "logger", "metrics", "mmds-config", "memory-hotplug", "pmem", "device-passthrough"])?
+    if j.opt_field("logger")? is .Some(s) { c.set_logger(s)? }
+    if j.opt_field("metrics")? is .Some(s) { c.set_metrics(s)? }
     c.set_boot(j.field("boot-source")?)?
     if j.opt_field("machine-config")? is .Some(s) { c.set_machine(s, true)? }
     if j.opt_field("drives")? is .Some(list) {
@@ -97,6 +108,42 @@ fn Config.read(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.E
     if j.opt_field("balloon")? is .Some(s) { c.set_balloon(s)? }
     if j.opt_field("entropy")? is .Some(s) { c.set_entropy(s)? }
     if j.opt_field("mmds-config")? is .Some(s) { c.set_mmds(s)? }
+}
+
+pub fn Config.set_logger(mut c: Config, j: std.json.Cursor) needs { fc.sys.Sys } fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["log_path", "level", "show_level", "show_log_origin", "module"])?
+    let level = fc.log.INFO
+    if j.opt_str("level")? is .Some(name) {
+        let .Some(l) = fc.log.level(name) else { fail invalid("Invalid LevelFilter") }
+        level = l
+    }
+    if j.opt_str("log_path")? is .Some(path) { c.log.fd = fc.log.open(path)? }
+    c.log.level = level
+    if j.opt_bool("show_level")? is .Some(b) { c.log.show_level = b }
+    if j.opt_bool("show_log_origin")? is .Some(b) { c.log.show_origin = b }
+    if j.opt_str("module")? is .Some(m) { c.log.module = m }
+}
+
+pub fn Config.set_metrics(mut c: Config, j: std.json.Cursor) needs { fc.sys.Sys } fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["metrics_path", "emit_id", "properties"])?
+    if c.metrics.fd >= 0 { fail invalid("Cannot initialize the metrics system due to bad user input: Metrics already initialized") }
+    let properties: Option<str> = .None
+    if j.opt_field("properties")? is .Some(p) {
+        let it = p
+        while it.next_field()? is .Some(f) { let _ = f.value.as_str()? }
+        properties = .Some(fc.mmds.canonical(std.bytes.to_str(p.raw()?) ?? "{}")?)
+    }
+    c.metrics.fd = fc.log.open(j.field("metrics_path")?.as_str()?)?
+    c.metrics.properties = move properties
+    if j.bool_or("emit_id", false)? { c.metrics.id = .Some(c.id.clone()) }
+}
+
+/// Sends the guest's serial output to a file or a pipe, at most so many bytes at a time.
+pub fn Config.set_serial(mut c: Config, j: std.json.Cursor) needs { fc.sys.Sys } fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["serial_out_path", "rate_limiter"])?
+    let rate = if j.opt_field("rate_limiter")? is .Some(r) { read_rate(r)? } else { Rate {} }
+    c.serial_fd = if j.opt_str("serial_out_path")? is .Some(path) { fc.log.open(path)? } else { 1 }
+    c.serial_rate = rate
 }
 
 pub fn Config.set_mmds(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {

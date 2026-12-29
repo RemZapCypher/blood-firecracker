@@ -36,6 +36,15 @@ fn Bucket.spend(mut b: Bucket, n: u64) {
     b.tokens -= std.num.min(n - from_burst, b.tokens)
 }
 
+/// Spends `n` tokens if they are there.
+pub fn Bucket.take(mut b: Bucket, n: u64, now: u64) -> bool {
+    if b.size == 0 { return true }
+    b.refill(now)
+    if !b.allows(n) { return false }
+    b.spend(n)
+    true
+}
+
 /// A device's limits. `blocked` says its queue holds work that ran out of tokens.
 @derive(Copy)
 pub struct Limiter { bandwidth: Bucket = Bucket {}, ops: Bucket = Bucket {}, blocked: bool = false }

@@ -54,6 +54,7 @@ pub struct Header {
 }
 
 pub struct Vsock {
+    counts: fc.metrics.Counters,
     t: fc.virtio.Transport, cid: u64, path: str, listener: i32, iov: fc.sys.Raw,
     conns: Vec<Conn>, pending: Vec<Pending>,
     /// Resets owed for ports with no connection: (local, peer).
@@ -66,7 +67,7 @@ pub fn open(cid: u64, path: str) -> Vsock needs { fc.sys.Sys, std.Unsafe } fails
     let config: Vec<u8> = []
     config.push_u64_le(cid)
     Vsock {
-        t: fc.virtio.Transport.new(19, 0, move config, 3), cid, path: path.clone(),
+        counts: fc.metrics.new(fc.metrics.VSOCK), t: fc.virtio.Transport.new(19, 0, move config, 3), cid, path: path.clone(),
         listener: fc.sys.unix_listen(path)?, iov: fc.sys.alloc(16384)?,
         conns: [], pending: [], resets: [], last_port: HOST_PORTS - 1,
     }
@@ -190,11 +191,14 @@ pub fn Vsock.process(mut v: Vsock, m: fc.mem.GuestMemory, now: u64) -> bool need
     let served = false
     let broken = false
     try {
+        v.counts.add(fc.metrics.VSOCK_TX_QUEUE_EVENT_COUNT, 1)
         let q = v.t.queues[TX]
         while q.pop(m)? is .Some(c) {
             if split(fc.virtio.windows(m, c.segs)) is .Some((h, data)) {
                 let known = h.get16(28) == 1 && h.get64(8) == HOST_CID && h.get64(0) == v.cid
                 let packet = read_header(h)
+                v.counts.add(fc.metrics.VSOCK_TX_PACKETS_COUNT, 1)
+                if packet.op == RW { v.counts.add(fc.metrics.VSOCK_TX_BYTES_COUNT, packet.len.to_u64()) }
                 if h.get16(28) != 1 { v.resets.push((packet.dst_port, packet.src_port)) }
                 else if known && packet.len.to_u64() <= fc.virtio.total_len(data) { v.receive(packet, data, now) }
             }
@@ -205,7 +209,7 @@ pub fn Vsock.process(mut v: Vsock, m: fc.mem.GuestMemory, now: u64) -> bool need
         if v.deliver(m, now)? { served = true }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
     if served { v.t.mark_used() }
-    if broken { v.t.break_down() }
+    if broken { v.t.break_down(); v.counts.add(fc.metrics.VSOCK_MUXER_EVENT_FAILS, 1) }
     served || broken
 }
 
@@ -257,6 +261,7 @@ fn Vsock.connect(mut v: Vsock, p: Header) needs { fc.sys.Sys, std.Unsafe } {
         fd = fc.sys.unix_connect("${v.path}_${p.dst_port}") ?? -1
     }
     if fd < 0 { v.resets.push((p.dst_port, p.src_port)); return }
+    v.counts.add(fc.metrics.VSOCK_CONNS_ADDED, 1)
     v.conns.push(Conn {
         fd, local_port: p.dst_port, peer_port: p.src_port, state: .PeerInit, owes: OWE_RESPONSE,
         backlog: [], peer_alloc: p.buf_alloc, peer_fwd_cnt: p.fwd_cnt,
@@ -265,6 +270,7 @@ fn Vsock.connect(mut v: Vsock, p: Header) needs { fc.sys.Sys, std.Unsafe } {
 
 fn Vsock.drop_conn(mut v: Vsock, i: u64) needs { fc.sys.Sys } {
     close(v.conns[i].fd)
+    v.counts.add(fc.metrics.VSOCK_CONNS_REMOVED, 1)
     let last = v.conns.len() - 1
     if i != last { v.conns.swap(i, last) }
     v.conns.truncate(last)
@@ -291,6 +297,8 @@ fn Vsock.deliver(mut v: Vsock, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
         let iov = v.iov
         let .Some(p) = v.conns[i].next_packet(data, iov, now) else { q.unpop(); continue }
         write_header(h, v.cid, p)
+        v.counts.add(fc.metrics.VSOCK_RX_PACKETS_COUNT, 1)
+        if p.op == RW { v.counts.add(fc.metrics.VSOCK_RX_BYTES_COUNT, p.len.to_u64()) }
         q.push_used(m, c.head, HEADER.to_u32() + p.len)?
         served = true
         // The connection swapped into this place is looked at next.
@@ -440,6 +448,7 @@ fn Vsock.greet(mut v: Vsock, i: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
         if !taken { break }
     }
     v.last_port = local
+    v.counts.add(fc.metrics.VSOCK_CONNS_ADDED, 1)
     v.conns.push(Conn { fd: v.pending[i].fd, local_port: local, peer_port: port, state: .LocalInit, owes: OWE_REQUEST, backlog: [] })
     true
 }

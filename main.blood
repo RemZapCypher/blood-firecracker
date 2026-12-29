@@ -4,7 +4,9 @@ namespace fc
 const USAGE: str = """
     usage: firecracker [--id ID] [--api-sock PATH | --no-api] [--config-file FILE] [--metadata FILE]
                        [--seccomp-filter FILE | --no-seccomp] [--mmds-size-limit BYTES]
-                       [--http-api-max-payload-size BYTES] [--version]
+                       [--http-api-max-payload-size BYTES] [--boot-timer] [--version]
+                       [--log-path FILE] [--level LEVEL] [--module NAME] [--show-level]
+                       [--show-log-origin] [--metrics-path FILE]
 
     --api-sock PATH                    the API's Unix socket (default /run/firecracker.socket)
     --no-api                           run --config-file without an API
@@ -14,6 +16,12 @@ const USAGE: str = """
     --no-seccomp                       filter no system calls: only for debugging
     --mmds-size-limit BYTES            the most metadata to store (default: the API payload limit)
     --http-api-max-payload-size BYTES  the largest API request (default 51200)
+    --log-path FILE                    a file or named pipe for the log (default: standard output)
+    --level LEVEL                      Off, Error, Warn, Info, Debug or Trace (default Info)
+    --module NAME                      log only what comes from modules that start with NAME
+    --show-level, --show-log-origin    put the level, or the module, on each line
+    --metrics-path FILE                a file or named pipe for metrics
+    --boot-timer                       log how long the guest took to write 123 to 0xc0000000
 
     Called by the name "jailer", this program is the jailer instead: see jailer --help.
 
@@ -22,6 +30,8 @@ const USAGE: str = """
 struct Options {
     id: str = "anonymous-instance", sock: str = "/run/firecracker.socket", config: str = "", metadata: str = "",
     filter: str = "", no_filter: bool = false, no_api: bool = false, payload: u64 = 51200, mmds: Option<u64> = .None,
+    log: str = "", level: str = "", module: str = "", show_level: bool = false, show_origin: bool = false, metrics: str = "",
+    boot_timer: bool = false, start_us: u64 = 0, start_cpu_us: u64 = 0, parent_cpu_us: u64 = 0,
 }
 
 fn read_options(args: Vec<str>) -> Options fails { fc.sys.Error } {
@@ -32,6 +42,9 @@ fn read_options(args: Vec<str>) -> Options fails { fc.sys.Error } {
         i += 1
         if name == "--no-api" { o.no_api = true; continue }
         if name == "--no-seccomp" { o.no_filter = true; continue }
+        if name == "--show-level" { o.show_level = true; continue }
+        if name == "--show-log-origin" { o.show_origin = true; continue }
+        if name == "--boot-timer" { o.boot_timer = true; continue }
         if i == args.len() { fail fc.sys.Error { what: "argument $name is unknown or needs a value" } }
         let v = args[i].clone()
         i += 1
@@ -43,8 +56,14 @@ fn read_options(args: Vec<str>) -> Options fails { fc.sys.Error } {
             "--seccomp-filter" => { o.filter = v },
             "--mmds-size-limit" => { o.mmds = .Some(number(name, v)?) },
             "--http-api-max-payload-size" => { o.payload = number(name, v)? },
+            "--log-path" => { o.log = v },
+            "--level" => { o.level = v },
+            "--module" => { o.module = v },
+            "--metrics-path" => { o.metrics = v },
             // The jailer passes these; they only feed metrics.
-            "--start-time-us" | "--start-time-cpu-us" | "--parent-cpu-time-us" => { let _ = number(name, v)? },
+            "--start-time-us" => { o.start_us = number(name, v)? },
+            "--start-time-cpu-us" => { o.start_cpu_us = number(name, v)? },
+            "--parent-cpu-time-us" => { o.parent_cpu_us = number(name, v)? },
             _ => fail fc.sys.Error { what: "unknown argument $name" },
         }
     }
@@ -70,6 +89,25 @@ fn is_jailer() -> bool needs { std.sys.Env } {
     name == "jailer" || name.ends_with("/jailer")
 }
 
+/// Sets up the log, the metrics and the boot timer from the command line.
+fn prepare(o: Options, mut c: fc.config.Config) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if o.level != "" {
+        c.log.level = fc.log.level(o.level) ?? { fail fc.sys.Error { what: "unknown log level ${o.level}" } }
+    }
+    c.log.module = o.module.clone()
+    c.log.show_level = o.show_level
+    c.log.show_origin = o.show_origin
+    if o.log != "" { c.log.fd = fc.log.open(o.log)? }
+    if o.metrics != "" { c.metrics.fd = fc.log.open(o.metrics)? }
+    if o.boot_timer { c.boot_timer = .Some((fc.sys.clock_us(1), fc.sys.clock_us(2))) }
+    if o.start_us > 0 { c.metrics.api.set("process_startup_time_us", fc.sys.clock_us(1) - std.num.min(o.start_us, fc.sys.clock_us(1))) }
+    let cpu = fc.sys.clock_us(2)
+    if o.start_cpu_us > 0 { c.metrics.api.set("process_startup_time_cpu_us", cpu - std.num.min(o.start_cpu_us, cpu) + o.parent_cpu_us) }
+    // The first line also makes the C library read the time zone, before the filters forbid it.
+    fc.log.learn_zone()
+    let _ = c.log.say(fc.log.INFO, "fc", "Running Firecracker v${fc.vmm.VERSION}")
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     if is_jailer() { return provide { std.Unsafe } { provide { fc.sys.Sys, fc.jailer.Host } { fc.jailer.main(args) } } }
@@ -79,7 +117,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
     try {
         let o = read_options(args)?
-        let c = if o.config == "" { fc.config.new(o.id) } else { fc.config.parse(read_file(o.config)?, o.id)? }
+        let c = fc.config.new(o.id)
+        provide { std.Unsafe } { provide { fc.sys.Sys } { prepare(o, mut c)? } }
+        if o.config != "" { let text = read_file(o.config)?; provide { std.Unsafe } { provide { fc.sys.Sys } { c.load(text)? } } }
         c.mmds_limit = o.mmds ?? o.payload
         if o.metadata != "" {
             try { c.edit_metadata(read_file(o.metadata)?, true)? } catch {
@@ -94,6 +134,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             let api = fc.http.open(if o.no_api { .None } else { .Some(o.sock) }, o.payload)?
             let vm = if o.config == "" { fc.control.configure(mut c, mut api)? } else { fc.vmm.build(c)? }
             vm.filter = filters.vcpu
+            vm.log = c.log.clone()
+            vm.boot_timer = c.boot_timer
             try { fc.seccomp.install(filters.vmm, true)? } catch { fc.sys.Error { what } => vm.stop(1, what) }
             fc.control.run(0, vm, mut c, mut api)
             vm.finish()

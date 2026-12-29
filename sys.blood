@@ -48,6 +48,7 @@ pub shareable extern service Sys {
     fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
     fn clock_gettime(id: i32, out: u64) -> i32 fails { std.os.Errno } = "clock_gettime"
+    fn localtime_r(seconds: u64, out: u64) -> u64 = "localtime_r"
     fn usleep(us: u32) -> i32 = "usleep"
     fn gettid() -> i32 = "gettid"
     fn getpid() -> i32 = "getpid"
@@ -106,6 +107,9 @@ pub fn Raw.put64(r: Raw, off: u64, v: u64) needs { std.Unsafe } {
     r.put32(off, v.to_u32())
     r.put32(off + 4, (v >> 32).to_u32())
 }
+/// Whole 64-bit loads and stores, for counters one thread writes and another reads.
+pub fn Raw.load64(r: Raw, off: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(r.at(off, 8)).read() }
+pub fn Raw.store64(r: Raw, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(r.at(off, 8)).write(v) }
 /// A single 16-bit load or store at an aligned address, for ring indexes the guest races on.
 pub fn Raw.load16(r: Raw, off: u64) -> u16 needs { std.Unsafe } {
     let v = std.ffi.MutPtr.from_raw<u16>(r.at(off, 2)).read()

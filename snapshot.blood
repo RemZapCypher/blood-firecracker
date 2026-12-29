@@ -274,6 +274,8 @@ pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, f
     let next = fc.config.parse(std.bytes.to_str(text) ?? "", c.id)?
     next.metadata = c.metadata.clone()
     next.mmds_limit = c.mmds_limit
+    next.serial_fd = c.serial_fd
+    next.serial_rate = c.serial_rate
     next.track_dirty = l.track
     for (id, tap) in l.taps { next.retarget_iface(id, tap)? }
     for (id, path) in l.drives { next.retarget_drive(id, path)? }
@@ -310,6 +312,8 @@ pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, f
     devices.restored = true
     if !l.realtime { devices.held = .Some(Held { clock: std.bytes.load_u64_le(clock, 0), tscs }) }
     fc.vmm.renew_generation(m)?
+    next.log = c.log.clone()
+    next.metrics = std.mem.replace(mut c.metrics, fc.metrics.Metrics {})
     c = move next
     fc.vmm.assemble(kvm, vm, move m, move vcpus, move devices, true)?
 }

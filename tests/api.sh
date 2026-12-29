@@ -29,6 +29,10 @@ for _ in $(seq 50); do [ -S "$T/api" ] && break; sleep 0.05; done
 
 is "GET / before boot" "$(api GET /)" '*"state":"Not started"*200'
 is "starting without a kernel is refused" "$(api PUT /actions '{"action_type":"InstanceStart"}')" '*kernel*400'
+is "logger" "$(api PUT /logger "{\"log_path\":\"$T/vmm.log\",\"level\":\"debug\",\"show_level\":true,\"show_log_origin\":true}")" 204
+is "a bad log level is refused" "$(api PUT /logger '{"level":"loud"}')" '*400'
+is "metrics" "$(api PUT /metrics "{\"metrics_path\":\"$T/metrics\",\"emit_id\":true,\"properties\":{\"team\":\"a\"}}")" 204
+is "metrics are set once" "$(api PUT /metrics "{\"metrics_path\":\"$T/metrics\"}")" '*already initialized*400'
 is "boot source" "$(api PUT /boot-source "{\"kernel_image_path\":\"$G/vmlinux-$K\",\"boot_args\":\"console=ttyS0 reboot=k panic=1\"}")" 204
 is "machine" "$(api PUT /machine-config '{"vcpu_count":2,"mem_size_mib":512}')" 204
 is "root drive" "$(api PUT /drives/root "{\"drive_id\":\"root\",\"path_on_host\":\"$G/ubuntu-24.04.squashfs\",\"is_root_device\":true,\"is_read_only\":true}")" 204
@@ -91,6 +95,23 @@ is "balloon reaches its target" "$s" '*"actual_mib":100*"total_memory"*200'
 is "swap a drive's file" "$(api PATCH /drives/data "{\"drive_id\":\"data\",\"path_on_host\":\"$T/b.img\"}")" 204
 is "guest sees the new size" "$(run 'sleep 0.3; blockdev --getsize64 /dev/vdb')" 50331648
 
+is "flush the metrics" "$(api PUT /actions '{"action_type":"FlushMetrics"}')" 204
+python3 -I - "$T/metrics" > "$T/m.out" 2>&1 <<'P'
+import json, sys
+# The first line was written when the guest started, and holds what came before.
+start, m = [json.loads(l) for l in open(sys.argv[1])]
+m["put_api_requests"] = start["put_api_requests"]
+assert m["id"] and m["properties"] == {"team": "a"}
+for path in ("block.read_bytes", "block_data.write_bytes", "net.rx_bytes_count", "net.tx_packets_count", "vsock.conns_added",
+             "vsock.rx_bytes_count", "balloon.inflate_count", "entropy.entropy_bytes", "uart.write_count",
+             "vcpu.exit_mmio_write", "vcpu.exit_io_out", "block.write_agg.sum_us", "put_api_requests.drive_count"):
+    v = m
+    for k in path.split("."): v = v[k]
+    if v <= 0: print(path, v)
+P
+is "metrics count what happened" "$(tail -n 4 "$T/m.out")" ""
+is "metrics are pre-boot only" "$(api PUT /metrics "{\"metrics_path\":\"$T/x\"}")" '*after starting*400'
+
 is "pause" "$(api PATCH /vm '{"state":"Paused"}')" 204
 is "state while paused" "$(api GET /)" '*"state":"Paused"*200'
 is "paused guest is silent" "$(ping -c 2 -i 0.2 -W 0.3 172.16.0.2 | grep -c 'bytes from')" 0
@@ -103,5 +124,22 @@ is "guest still runs" "$(run 'echo alive')" alive
 is "Ctrl+Alt+Del" "$(api PUT /actions '{"action_type":"SendCtrlAltDel"}')" 204
 for _ in $(seq 100); do kill -0 $VMM 2>/dev/null || break; sleep 0.1; done
 wait $VMM; is "guest shuts down on it" "$?" 0
+# A second microVM, whose console goes to a file at a limited rate.
+T2=$T/two; mkdir "$T2"
+${FC:-build/firecracker} --api-sock "$T2/api" < /dev/null > /dev/null 2>&1 & SMALL=$!
+for _ in $(seq 50); do [ -S "$T2/api" ] && break; sleep 0.05; done
+small() { T=$T2 api "$@"; }
+small PUT /boot-source "{\"kernel_image_path\":\"$G/vmlinux-$K\",\"initrd_path\":\"$G/initramfs.cpio\",\"boot_args\":\"console=ttyS0\"}" > /dev/null
+small PUT /metrics "{\"metrics_path\":\"$T2/metrics\"}" > /dev/null
+is "serial output to a file" "$(small PUT /serial "{\"serial_out_path\":\"$T2/serial\",\"rate_limiter\":{\"size\":3000,\"refill_time\":600000}}")" 204
+small PUT /actions '{"action_type":"InstanceStart"}' > /dev/null; sleep 2
+small PUT /actions '{"action_type":"FlushMetrics"}' > /dev/null
+is "the file holds what the limit allows" "$(stat -c %s "$T2/serial")" '30[0-4][0-9]'
+is "the rest is dropped and counted" "$(tail -n 1 "$T2/metrics" | jq '.uart.rate_limiter_dropped_bytes > 1000')" true
+kill $SMALL
+
+is "log lines" "$(grep -cE '^[0-9-]+T[0-9:]+\.[0-9]{9} \[test:main:INFO:fc\.control\] The API server received a PUT request on "/drives/root"; status code: 204\.$' "$T/vmm.log")" 1
+is "log tells the refusals and the end" "$(grep -c ':ERROR:.*refused\|exit_code=0' "$T/vmm.log")" '[3-9]'
+is "metrics are flushed at the end" "$(tail -n 1 "$T/metrics" | jq -r '.latencies_us.pause_vm > 0, .patch_api_requests.instance_info_count' | head -1; wc -l < "$T/metrics")" $'true\n3'
 [ $FAILED = 0 ] || { echo "--- log"; grep -av '^\[ ' "$T/log" | tail -40; }
 exit $FAILED

@@ -1,0 +1,52 @@
+/// The VMM's log, from `logger/logging.rs`.
+namespace fc.log
+
+pub const ERROR: u8 = 1
+pub const WARN: u8 = 2
+pub const INFO: u8 = 3
+const NAMES: [str; 6] = ["OFF", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
+
+/// Where messages go and how they look. A copy writes to the same place.
+pub struct Log { fd: i32 = 1, id: str = "", level: u8 = 3, show_level: bool = false, show_origin: bool = false, module: str = "" }
+
+pub fn level(name: str) -> Option<u8> {
+    let s = std.text.upper(name)
+    if s == "WARNING" { return .Some(WARN) }
+    for i in 0..NAMES.len() { if NAMES[i] == s { return .Some(i.to_u8()) } }
+    .None
+}
+
+fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The local time, as `2024-01-31T12:34:56.000000789`.
+fn stamp() -> str needs { fc.sys.Sys, std.Unsafe } {
+    let b = fc.sys.alloc(4096) ?? { return "" }
+    let _ = fc.sys.Sys.clock_gettime(0, b.addr) ?? -1
+    let _ = fc.sys.Sys.localtime_r(b.addr, b.addr + 64)
+    // struct tm: sec, min, hour, mday, mon, year.
+    let t = b.sub(64, 64)
+    let nanos = "${b.get64(8)}"
+    while nanos.len() < 9 { nanos = "0$nanos" }
+    let out = "${t.get32(20) + 1900}-${two(t.get32(16) + 1)}-${two(t.get32(12))}T${two(t.get32(8))}:${two(t.get32(4))}:${two(t.get32(0))}.$nanos"
+    let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1
+    out
+}
+
+/// Reads the time zone, which needs files that are out of reach later.
+pub fn learn_zone() needs { fc.sys.Sys, std.Unsafe } { let _ = stamp() }
+
+/// Writes one message from module `origin`; answers false if it was lost.
+pub fn Log.say(l: Log, level: u8, origin: str, text: str) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    if level > l.level || !origin.starts_with(l.module) { return true }
+    let tag = if l.show_level { ":${NAMES[level.to_u64()]}" } else { "" }
+    let from = if l.show_origin { ":$origin" } else { "" }
+    // A guest or an API client must not be able to forge a line.
+    let line = "${stamp()} [${l.id}:main$tag$from] ${text.replace("\n", " ")}\n"
+    (fc.sys.Sys.write(l.fd, std.bytes.of_str(line)) ?? -1) == line.len().to_i64()
+}
+
+/// Opens a log or metrics destination: a file to append to, or a named pipe.
+pub fn open(path: str) -> i32 needs { fc.sys.Sys } fails { fc.sys.Error } {
+    // O_RDWR keeps a pipe usable while nobody reads it; O_APPEND and O_NONBLOCK.
+    fc.sys.open(path, fc.sys.O_RDWR | fc.sys.O_CREAT | 0x400 | 0x800)?
+}

@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: ["ioctl", "mmap", "open", "close", "pread", "pwrite", "read", "write", "poll", "lseek",
             "fdatasync", "readv", "writev", "memcpy", "getrandom", "madvise", "eventfd", "socket", "bind",
-            "connect", "listen", "accept4", "send", "usleep", "clock_gettime", "gettid", "getpid", "syscall", "prctl", "pthread_sigmask",
+            "connect", "listen", "accept4", "send", "usleep", "clock_gettime", "localtime_r", "gettid", "getpid", "syscall", "prctl", "pthread_sigmask",
             "sigtimedwait", "sendmsg", "munmap", "mincore", "ftruncate", "fsync", "tcgetattr", "mount", "umount2", "unshare", "setns", "mknod", "chown", "chmod", "mkdir",
             "rmdir", "chdir", "fork", "setsid", "getsid", "dup2", "execve", "setgroups", "setgid", "setuid",
             "setrlimit", "realpath", "fchown", "tcsetattr", "_exit"]

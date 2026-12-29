@@ -6,7 +6,7 @@ const OK: u8 = 0
 const IOERR: u8 = 1
 const UNSUPPORTED: u8 = 2
 
-pub struct Block { t: fc.virtio.Transport, id: str, fd: i32, sectors: u64, read_only: bool, limiter: fc.limiter.Limiter }
+pub struct Block { counts: fc.metrics.Counters, t: fc.virtio.Transport, id: str, fd: i32, sectors: u64, read_only: bool, limiter: fc.limiter.Limiter }
 
 fn capacity(sectors: u64) -> Vec<u8> {
     let c: Vec<u8> = []
@@ -20,7 +20,7 @@ pub fn open(id: str, path: str, read_only: bool, writeback: bool, limiter: fc.li
     let fd = fc.sys.open(path, if read_only { fc.sys.O_RDONLY } else { fc.sys.O_RDWR })?
     let sectors = fc.sys.file_size(fd)? / SECTOR
     let features: u64 = (if writeback { 1 << 9 } else { 0 }) | (if read_only { 1 << 5 } else { 0 })
-    Block { t: fc.virtio.Transport.new(2, features, capacity(sectors), 1), id: id.clone(), fd, sectors, read_only, limiter }
+    Block { counts: fc.metrics.new(fc.metrics.BLOCK), t: fc.virtio.Transport.new(2, features, capacity(sectors), 1), id: id.clone(), fd, sectors, read_only, limiter }
 }
 
 /// Takes over the file of `fresh`; the caller interrupts the guest, which reads the new capacity.
@@ -30,11 +30,13 @@ pub fn Block.adopt(mut b: Block, fresh: Block) needs { fc.sys.Sys } {
     b.sectors = fresh.sectors
     b.t.config = capacity(fresh.sectors)
     b.t.mark_config()
+    b.counts.add(fc.metrics.BLOCK_UPDATE_COUNT, 1)
 }
 
 /// Serves the queue until it is empty or out of tokens; answers whether to interrupt.
 pub fn Block.process(mut b: Block, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     if !b.t.is_active() { return false }
+    b.counts.add(fc.metrics.BLOCK_QUEUE_EVENT_COUNT, 1)
     let q = b.t.queues[0]
     let served = false
     let broken = false
@@ -42,16 +44,43 @@ pub fn Block.process(mut b: Block, m: fc.mem.GuestMemory, now: u64) -> bool need
         while q.pop(m)? is .Some(c) {
             let w = fc.virtio.windows(m, c.segs)
             let bytes = if w.len() > 2 { fc.virtio.total_len(w[1..w.len() - 1]) } else { 0 }
-            if !b.limiter.consume(bytes, now) { q.unpop(); break }
+            if !b.limiter.consume(bytes, now) {
+                q.unpop()
+                b.counts.add(fc.metrics.BLOCK_RATE_LIMITER_THROTTLED_EVENTS, 1)
+                break
+            }
+            let start = std.perf.now_ns()
             let written = b.serve(c.segs, w)
+            b.count(w, bytes, written, (std.perf.now_ns() - start) / 1000)
             q.push_used(m, c.head, written)?
             served = true
         }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
     b.t.queues[0] = q
     if served { b.t.mark_used() }
-    if broken { b.t.break_down() }
+    if broken { b.t.break_down(); b.counts.add(fc.metrics.BLOCK_EVENT_FAILS, 1) }
     served || broken
+}
+
+/// Counts one request that has just run.
+fn Block.count(mut b: Block, w: [fc.sys.Raw], bytes: u64, written: u32, us: u64) needs { std.Unsafe } {
+    if written == 0 { b.counts.add(fc.metrics.BLOCK_INVALID_REQS_COUNT, 1); return }
+    let failed = w[w.len() - 1].get8(0) != OK
+    if failed { b.counts.add(fc.metrics.BLOCK_EXECUTE_FAILS, 1); return }
+    match w[0].get32(0) {
+        0 => {
+            b.counts.add(fc.metrics.BLOCK_READ_COUNT, 1)
+            b.counts.add(fc.metrics.BLOCK_READ_BYTES, bytes)
+            b.counts.time(fc.metrics.BLOCK_READ_AGG, us)
+        },
+        1 => {
+            b.counts.add(fc.metrics.BLOCK_WRITE_COUNT, 1)
+            b.counts.add(fc.metrics.BLOCK_WRITE_BYTES, bytes)
+            b.counts.time(fc.metrics.BLOCK_WRITE_AGG, us)
+        },
+        4 => b.counts.add(fc.metrics.BLOCK_FLUSH_COUNT, 1),
+        _ => {},
+    }
 }
 
 /// Runs one request: a 16-byte header, data segments, then a status byte the device writes.

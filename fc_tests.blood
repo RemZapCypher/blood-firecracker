@@ -90,49 +90,57 @@ const JSON: str = r#"{"boot-source":{"kernel_image_path":"k","boot_args":"a=b","
 "machine-config":{"vcpu_count":2,"mem_size_mib":256}}"#
 
 test "configuration puts the root drive first" {
-    let c = fc.config.parse(JSON, "t")?
-    assert c.vcpus == 2
-    assert c.drives[0].id == "r"
-    assert c.drives[1].id == "data"
-    assert c.cmdline() == "a=b pci=off root=/dev/vda ro virtio_mmio.device=4K@0xc0001000:5 virtio_mmio.device=4K@0xc0002000:6"
+    provide { std.Unsafe } { provide { fc.sys.Sys } {
+        let c = fc.config.parse(JSON, "t")?
+        assert c.vcpus == 2
+        assert c.drives[0].id == "r"
+        assert c.drives[1].id == "data"
+        assert c.cmdline() == "a=b pci=off root=/dev/vda ro virtio_mmio.device=4K@0xc0001000:5 virtio_mmio.device=4K@0xc0002000:6"
+    } }
 }
 
 test "configuration refuses what it cannot honour" {
-    let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"pmem\":[{\"id\":3}]"), "t")
-    let .Err(e) = r else { fail std.NotFound {} }
-    assert e.what.contains("pmem")
+    provide { std.Unsafe } { provide { fc.sys.Sys } {
+        let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"pmem\":[{\"id\":3}]"), "t")
+        let .Err(e) = r else { fail std.NotFound {} }
+        assert e.what.contains("pmem")
+    } }
 }
 
-fn send(mut c: fc.config.Config, method: str, path: str, body: str) -> str {
+fn send(mut c: fc.config.Config, method: str, path: str, body: str) -> str needs { fc.sys.Sys } {
     let r = fc.control.before_boot(mut c, fc.http.Request { method: method.clone(), path: path.clone(), body: body.clone() })
     "${r.status} ${r.body}"
 }
 
 test "the API configures a microVM before boot" {
-    let c = fc.config.new("vm1")
-    assert send(mut c, "GET", "/", "") == r#"200 {"id":"vm1","state":"Not started","vmm_version":"1.17.0-dev","app_name":"Firecracker"}"#
-    assert send(mut c, "PUT", "/boot-source", r#"{"kernel_image_path":"k"}"#) == "204 "
-    assert send(mut c, "PATCH", "/machine-config", r#"{"vcpu_count":2}"#) == "204 "
-    assert c.vcpus == 2 && c.mem_mib == 128
-    assert send(mut c, "PATCH", "/machine-config", "{}").starts_with("400")
-    assert send(mut c, "PUT", "/machine-config", r#"{"vcpu_count":3,"mem_size_mib":128,"smt":true}"#).starts_with("400")
-    assert send(mut c, "PUT", "/machine-config", r#"{"vcpu_count":2,"mem_size_mib":128,"cpus":1}"#).contains("`cpus`")
-    let drive = r#"{"drive_id":"a","path_on_host":"p","is_root_device":true}"#
-    assert send(mut c, "PUT", "/drives/b", drive).contains("does not match")
-    assert send(mut c, "PUT", "/drives/a", drive) == "204 "
-    assert send(mut c, "PUT", "/drives/a", drive) == "204 "
-    assert c.drives.len() == 1
-    assert send(mut c, "PUT", "/drives/b", drive.replace("\"a\"", "\"b\"")).contains("root block device already")
-    assert send(mut c, "PATCH", "/vm", r#"{"state":"Paused"}"#).contains("before starting")
-    assert send(mut c, "GET", "/nothing", "").contains("Invalid request method and/or path: GET /nothing.")
-    assert send(mut c, "PUT", "/balloon", r#"{"amount_mib":129,"deflate_on_oom":true}"#).starts_with("400")
+    provide { std.Unsafe } { provide { fc.sys.Sys } {
+        let c = fc.config.new("vm1")
+        assert send(mut c, "GET", "/", "") == r#"200 {"id":"vm1","state":"Not started","vmm_version":"1.17.0-dev","app_name":"Firecracker"}"#
+        assert send(mut c, "PUT", "/boot-source", r#"{"kernel_image_path":"k"}"#) == "204 "
+        assert send(mut c, "PATCH", "/machine-config", r#"{"vcpu_count":2}"#) == "204 "
+        assert c.vcpus == 2 && c.mem_mib == 128
+        assert send(mut c, "PATCH", "/machine-config", "{}").starts_with("400")
+        assert send(mut c, "PUT", "/machine-config", r#"{"vcpu_count":3,"mem_size_mib":128,"smt":true}"#).starts_with("400")
+        assert send(mut c, "PUT", "/machine-config", r#"{"vcpu_count":2,"mem_size_mib":128,"cpus":1}"#).contains("`cpus`")
+        let drive = r#"{"drive_id":"a","path_on_host":"p","is_root_device":true}"#
+        assert send(mut c, "PUT", "/drives/b", drive).contains("does not match")
+        assert send(mut c, "PUT", "/drives/a", drive) == "204 "
+        assert send(mut c, "PUT", "/drives/a", drive) == "204 "
+        assert c.drives.len() == 1
+        assert send(mut c, "PUT", "/drives/b", drive.replace("\"a\"", "\"b\"")).contains("root block device already")
+        assert send(mut c, "PATCH", "/vm", r#"{"state":"Paused"}"#).contains("before starting")
+        assert send(mut c, "GET", "/nothing", "").contains("Invalid request method and/or path: GET /nothing.")
+        assert send(mut c, "PUT", "/balloon", r#"{"amount_mib":129,"deflate_on_oom":true}"#).starts_with("400")
+    } }
 }
 
 test "a saved configuration reads back the same" {
-    let c = fc.config.parse(JSON, "t")?
-    assert send(mut c, "PUT", "/network-interfaces/e", r#"{"iface_id":"e","host_dev_name":"tap0","guest_mac":"06:00:AC:10:00:02","tx_rate_limiter":{"ops":{"size":5,"refill_time":100}}}"#) == "204 "
-    assert send(mut c, "PUT", "/vsock", r#"{"guest_cid":3,"uds_path":"v\"s"}"#) == "204 "
-    assert fc.config.parse(c.json(), "t")?.json() == c.json()
+    provide { std.Unsafe } { provide { fc.sys.Sys } {
+        let c = fc.config.parse(JSON, "t")?
+        assert send(mut c, "PUT", "/network-interfaces/e", r#"{"iface_id":"e","host_dev_name":"tap0","guest_mac":"06:00:AC:10:00:02","tx_rate_limiter":{"ops":{"size":5,"refill_time":100}}}"#) == "204 "
+        assert send(mut c, "PUT", "/vsock", r#"{"guest_cid":3,"uds_path":"v\"s"}"#) == "204 "
+        assert fc.config.parse(c.json(), "t")?.json() == c.json()
+    } }
 }
 
 test "mac addresses" {

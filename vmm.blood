@@ -17,6 +17,9 @@ pub struct Devices {
     blocks: Vec<fc.block.Block>, nets: Vec<fc.net.Net>, balloons: Vec<fc.misc.Balloon>,
     vsocks: Vec<fc.vsock.Vsock>, rngs: Vec<fc.misc.Rng>,
     store: fc.mmds.Store,
+    counts: fc.metrics.Counters,
+    /// Where the serial port's output goes, and how fast it may.
+    out_fd: i32 = 1, out_rate: fc.limiter.Bucket = fc.limiter.Bucket {},
     /// Set from a restore until the guest first runs, with its clocks if they must wait for that.
     restored: bool = false, held: Option<fc.snapshot.Held> = .None,
     /// The guest accepted or reset a device, or queued work, that changes what the event loop
@@ -25,7 +28,7 @@ pub struct Devices {
 }
 
 @derive(Copy)
-pub struct Vcpu { index: u32, fd: i32, run: fc.sys.Raw, mask: fc.sys.Raw }
+pub struct Vcpu { index: u32, fd: i32, run: fc.sys.Raw, mask: fc.sys.Raw, counts: fc.sys.Raw }
 
 /// How the event loop stops and restarts the vCPUs.
 pub struct Gate {
@@ -42,6 +45,9 @@ pub struct Vm {
     gate: Gate, devices: std.sync.Mutex<Devices>,
     /// The seccomp filter each vCPU thread puts on itself.
     filter: Vec<u64> = [],
+    /// One more than the exit code, once a vCPU has ended the microVM.
+    ending: std.sync.Atomic<u32> = std.sync.Atomic.new(0),
+    log: fc.log.Log = fc.log.Log {}, boot_timer: Option<(u64, u64)> = .None,
 }
 
 pub fn setup_vm(kvm: i32) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
@@ -98,6 +104,8 @@ pub fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsaf
     let d = Devices {
         uart: fc.serial.Uart.new(), keyboard: fc.serial.Keyboard.new(),
         slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [], store: new_store(c)?,
+        counts: fc.metrics.new(fc.metrics.UART), out_fd: c.serial_fd,
+        out_rate: fc.limiter.Bucket.new(c.serial_rate.size, c.serial_rate.burst, c.serial_rate.refill_ms),
     }
     for x in c.drives {
         d.slots.push(Slot { kind: .Block, index: d.blocks.len() })
@@ -162,7 +170,7 @@ pub fn new_vcpus(kvm: i32, vm: i32, count: u64) -> Vec<Vcpu> needs { fc.sys.Sys 
         let fd = fc.sys.ioctl(vm, fc.kvm.CREATE_VCPU, i, "cannot create vCPU $i")?
         let addr = fc.sys.Sys.mmap(0, run_size, fc.sys.PROT_RW, fc.sys.MAP_SHARED, fd, 0)
         if addr == std.u64.MAX { fail fc.sys.Error { what: "cannot map kvm_run" } }
-        vcpus.push(Vcpu { index: i.to_u32(), fd, run: fc.sys.Raw { addr, len: run_size }, mask: fc.sys.alloc(4096)? })
+        vcpus.push(Vcpu { index: i.to_u32(), fd, run: fc.sys.Raw { addr, len: run_size }, mask: fc.sys.alloc(4096)?, counts: fc.sys.alloc(4096)? })
     }
     vcpus
 }
@@ -211,10 +219,21 @@ pub fn renew_generation(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } 
 }
 
 /// Restores the terminal and ends the process, whatever the other tasks are doing.
-pub fn Vm.stop(vm: Vm, code: i32, why: str) needs { fc.sys.Sys } {
+pub fn Vm.stop(vm: Vm, code: i32, why: str) needs { fc.sys.Sys, std.Unsafe } {
     vm.tty.restore()
     if why.len() > 0 { fc.console.log(why) }
+    let _ = vm.log.say(if code == 0 { fc.log.INFO } else { fc.log.ERROR }, "fc.vmm", "Firecracker exiting ${if code == 0 { "successfully" } else { "with error: $why" }}. exit_code=$code")
     fc.sys.Sys.exit_now(code)
+}
+
+/// Ends the microVM from a vCPU: the event loop reports the last metrics, then exits.
+fn Vm.end(vm: Vm, code: i32, why: str) needs { fc.sys.Sys, std.Unsafe } {
+    if why.len() > 0 { fc.console.log(why) }
+    vm.ending.store(code.to_u32() + 1, .SeqCst)
+    fc.sys.signal_event(vm.wake)
+    // The event loop may be waiting for this very vCPU to pause.
+    for _ in 0..200 { let _ = fc.sys.Sys.usleep(10000) }
+    vm.stop(code, "")
 }
 
 /// Takes a microVM apart. Only the type checker needs it: a running one ends with the process.
@@ -266,9 +285,9 @@ pub fn Vm.run_vcpu(vm: Vm, v: Vcpu) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
     v.mask.put32(256, 8)
     v.mask.put64(260, v.mask.get64(128) & (std.u64.MAX ^ KICK_BIT))
     if (fc.sys.Sys.ioctl(v.fd, fc.kvm.SET_SIGNAL_MASK, v.mask.addr + 256) ?? -1) != 0 {
-        vm.stop(1, "vCPU ${v.index}: cannot set the signal mask")
+        vm.end(1, "vCPU ${v.index}: cannot set the signal mask")
     }
-    try { fc.seccomp.install(vm.filter, false)? } catch { fc.sys.Error { what } => vm.stop(1, "vCPU ${v.index}: $what") }
+    try { fc.seccomp.install(vm.filter, false)? } catch { fc.sys.Error { what } => vm.end(1, "vCPU ${v.index}: $what") }
     vm.gate.tids[v.index.to_u64()].store(fc.sys.Sys.gettid().to_u32(), .SeqCst)
     vm.gate.wait()
     while true {
@@ -280,19 +299,28 @@ pub fn Vm.run_vcpu(vm: Vm, v: Vcpu) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
                     vm.gate.wait()
                     continue
                 }
-                vm.stop(1, "vCPU ${v.index}: KVM_RUN failed: errno $code")
+                vm.end(1, "vCPU ${v.index}: KVM_RUN failed: errno $code")
             },
         }
         let reason = v.run.get32(8)
+        let start = std.perf.now_ns()
         match reason {
-            fc.kvm.EXIT_IO => vm.port_io(v.run),
-            fc.kvm.EXIT_MMIO => vm.mmio(v.run),
+            fc.kvm.EXIT_IO => {
+                vm.port_io(v.run)
+                if v.run.get8(32) == 1 { fc.metrics.count_exit(v.counts, fc.metrics.VCPU_EXIT_IO_OUT, fc.metrics.VCPU_EXIT_IO_OUT_AGG, start) }
+                else { fc.metrics.count_exit(v.counts, fc.metrics.VCPU_EXIT_IO_IN, fc.metrics.VCPU_EXIT_IO_IN_AGG, start) }
+            },
+            fc.kvm.EXIT_MMIO => {
+                vm.mmio(v.run)
+                if v.run.get8(52) != 0 { fc.metrics.count_exit(v.counts, fc.metrics.VCPU_EXIT_MMIO_WRITE, fc.metrics.VCPU_EXIT_MMIO_WRITE_AGG, start) }
+                else { fc.metrics.count_exit(v.counts, fc.metrics.VCPU_EXIT_MMIO_READ, fc.metrics.VCPU_EXIT_MMIO_READ_AGG, start) }
+            },
             fc.kvm.EXIT_INTR => {},
-            fc.kvm.EXIT_HLT | fc.kvm.EXIT_SHUTDOWN => vm.stop(0, "vCPU ${v.index}: guest shut down"),
-            fc.kvm.EXIT_SYSTEM_EVENT => vm.stop(0, "guest system event ${v.run.get32(32)}"),
-            fc.kvm.EXIT_FAIL_ENTRY => vm.stop(1, "vCPU ${v.index}: entry failed, hardware reason ${v.run.get64(32)}"),
-            fc.kvm.EXIT_INTERNAL_ERROR => vm.stop(1, "vCPU ${v.index}: KVM internal error ${v.run.get32(32)}"),
-            _ => vm.stop(1, "vCPU ${v.index}: unexpected exit $reason"),
+            fc.kvm.EXIT_HLT | fc.kvm.EXIT_SHUTDOWN => vm.end(0, "vCPU ${v.index}: guest shut down"),
+            fc.kvm.EXIT_SYSTEM_EVENT => vm.end(0, "guest system event ${v.run.get32(32)}"),
+            fc.kvm.EXIT_FAIL_ENTRY => vm.end(1, "vCPU ${v.index}: entry failed, hardware reason ${v.run.get64(32)}"),
+            fc.kvm.EXIT_INTERNAL_ERROR => vm.end(1, "vCPU ${v.index}: KVM internal error ${v.run.get32(32)}"),
+            _ => vm.end(1, "vCPU ${v.index}: unexpected exit $reason"),
         }
     }
 }
@@ -317,25 +345,42 @@ fn Vm.port_io(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsaf
 fn port_is_ours(port: u64) -> bool { (port >= 0x3f8 && port < 0x400) || port == 0x60 || port == 0x64 }
 
 fn Vm.port_read(vm: Vm, port: u64) -> u8 needs { fc.kvm.Kvm } {
-    if port >= 0x3f8 { return vm.devices.with { mut d => d.uart.read(port - 0x3f8) } }
+    if port >= 0x3f8 { return vm.devices.with { mut d => d.counts.add(fc.metrics.UART_READ_COUNT, 1); d.uart.read(port - 0x3f8) } }
     let (value, effect) = vm.devices.with { mut d => d.keyboard.read(port - 0x60) }
     if effect == .Interrupt { fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD) }
     value
 }
 
-fn Vm.port_write(vm: Vm, port: u64, v: u8) needs { fc.sys.Sys, fc.kvm.Kvm } {
+/// Writes one byte of guest console output, or drops it when over the limit.
+fn Devices.emit(mut d: Devices, b: u8) needs { fc.sys.Sys } {
+    if !d.out_rate.take(1, std.perf.now_ns()) { d.counts.add(fc.metrics.UART_RATE_LIMITER_DROPPED_BYTES, 1); return }
+    d.counts.add(if fc.console.put(d.out_fd, b) { fc.metrics.UART_WRITE_COUNT } else { fc.metrics.UART_MISSED_WRITE_COUNT }, 1)
+}
+
+fn Vm.port_write(vm: Vm, port: u64, v: u8) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
     if port >= 0x3f8 && port < 0x400 {
-        let e = vm.devices.with { mut d => d.uart.write(port - 0x3f8, v) }
-        if e.out is .Some(b) { fc.console.put(b) }
+        let e = vm.devices.with { mut d =>
+            let e = d.uart.write(port - 0x3f8, v)
+            if e.out is .Some(b) { d.emit(b) }
+            e
+        }
         if e.irq { fc.kvm.pulse(vm.fd, fc.layout.GSI_COM1) }
     } else if port == 0x60 || port == 0x64 {
         let effect = vm.devices.with { mut d => d.keyboard.write(port - 0x60, v) }
         match effect {
-            .Reset => vm.stop(0, ""),
+            .Reset => vm.end(0, ""),
             .Interrupt => fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD),
             .Nothing => {},
         }
     }
+}
+
+/// The guest wrote to the boot timer: it reached user space.
+fn Vm.boot_done(vm: Vm) needs { fc.sys.Sys, std.Unsafe } {
+    let .Some((wall, cpu)) = vm.boot_timer else { return }
+    let us = fc.sys.clock_us(1) - wall
+    let used = fc.sys.clock_us(2) - cpu
+    let _ = vm.log.say(fc.log.INFO, "fc.vmm", "Guest-boot-time = $us us ${us / 1000} ms, $used CPU us ${used / 1000} CPU ms")
 }
 
 fn Vm.mmio(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
@@ -344,7 +389,10 @@ fn Vm.mmio(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
     let is_write = run.get8(52) != 0
     let v = run.get64(40)
     if !is_write { run.put64(40, 0) }
-    if addr < fc.layout.MMIO_DEVICES_START { return }
+    if addr < fc.layout.MMIO_DEVICES_START {
+        if addr == fc.layout.MMIO32_MEM_START && is_write && size == 1 && v & 0xff == 123 { vm.boot_done() }
+        return
+    }
     let slot = (addr - fc.layout.MMIO_DEVICES_START) / fc.layout.MMIO_LEN
     let offset = addr % fc.layout.MMIO_LEN
     if !is_write {

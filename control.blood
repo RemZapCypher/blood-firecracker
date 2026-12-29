@@ -13,9 +13,12 @@ pub fn configure(mut c: fc.config.Config, mut api: fc.http.Server) -> fc.vmm.Vm 
         api.watch(mut p)
         p.wait(1000)
         for (fd, r) in api.receive(p) {
+            let began = std.perf.now_ns()
             if r.method == "PUT" && r.path == "/actions" && action(r.body) == "InstanceStart" {
                 try {
+                    if c.boot_timer is .Some(_) { c.boot_timer = .Some((fc.sys.clock_us(1), fc.sys.clock_us(2))) }
                     let vm = fc.vmm.build(c)?
+                    c.metrics.request("PUT", "actions", true)
                     api.reply(fd, fc.http.ok())
                     return vm
                 } catch { fc.sys.Error { what } => api.reply(fd, fc.http.fault("Start microvm error: $what")) }
@@ -36,6 +39,8 @@ pub fn configure(mut c: fc.config.Config, mut api: fc.http.Server) -> fc.vmm.Vm 
                 for (l, resume) in wanted {
                     try {
                         let vm = fc.snapshot.load(l, mut c)?
+                        took(mut c, "vmm_load_snapshot", "", began)
+                        took(mut c, "load_snapshot", "load snapshot", began)
                         if resume { try { resume_vm(vm)? } catch { fc.sys.Error { what } => vm.stop(1, what) } }
                         api.reply(fd, fc.http.ok())
                         return vm
@@ -46,10 +51,31 @@ pub fn configure(mut c: fc.config.Config, mut api: fc.http.Server) -> fc.vmm.Vm 
                 }
                 continue
             }
-            api.reply(fd, before_boot(mut c, r))
+            let a = before_boot(mut c, r)
+            note(mut c, r, a)
+            api.reply(fd, a)
         }
         continue
     }
+}
+
+/// Counts and logs one answered request.
+fn note(mut c: fc.config.Config, r: fc.http.Request, a: fc.http.Reply) needs { fc.sys.Sys, std.Unsafe } {
+    let (what, _) = target(r.path)
+    c.metrics.request(r.method, what, a.status < 400)
+    let ok = if a.status < 400 {
+        c.log.say(fc.log.INFO, "fc.control", "The API server received a ${r.method} request on ${fc.config.quote(r.path)}; status code: ${a.status}.")
+    } else {
+        c.log.say(fc.log.ERROR, "fc.control", "The API server refused a ${r.method} request on ${fc.config.quote(r.path)}: ${a.body}")
+    }
+    if !ok { c.metrics.log.bump("missed_log_count") }
+}
+
+/// Records how long an action took since `began`, and logs it if it has a `name`.
+fn took(mut c: fc.config.Config, metric: str, name: str, began: u64) needs { fc.sys.Sys, std.Unsafe } {
+    let us = (std.perf.now_ns() - began) / 1000
+    c.metrics.took.set(metric, us)
+    if name != "" { let _ = c.log.say(fc.log.INFO, "fc.control", "'$name' API request took $us us.") }
 }
 
 /// Lets a paused microVM run, for the first time after a restore or again.
@@ -128,7 +154,7 @@ fn unknown(r: fc.http.Request) -> fc.http.Reply { fc.http.fault("Invalid request
 /// Runs a body handler, turning its failures into faults.
 fn malformed() -> fc.http.Reply { fc.http.fault("An error occurred when deserializing the json body of a request: a field is missing, or has the wrong type, or the JSON is malformed.") }
 
-pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply {
+pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply needs { fc.sys.Sys } {
     if read_only(c, r, "Not started") is .Some(reply) { return reply }
     if r.method != "GET" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
     let (what, id) = target(r.path)
@@ -143,6 +169,9 @@ pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply
             "PUT vsock" => c.set_vsock(j)?,
             "PUT entropy" => c.set_entropy(j)?,
             "PUT balloon" => c.set_balloon(j)?,
+            "PUT logger" => c.set_logger(j)?,
+            "PUT metrics" => c.set_metrics(j)?,
+            "PUT serial" => c.set_serial(j)?,
             "PUT mmds" => { if id == "config" { c.set_mmds(j)? } else { c.edit_metadata(r.body, true)? } },
             "PATCH mmds" => c.edit_metadata(r.body, false)?,
             "GET mmds" => return read_mmds(c, c.metadata),
@@ -182,13 +211,22 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
         match "${r.method} $what" {
             "PATCH vm" => {
                 let state = j.field("state")?.as_str()?
-                if state == "Paused" { if !paused { vm.pause() } }
-                else if state == "Resumed" { if paused { resume_vm(vm)? } }
+                let began = std.perf.now_ns()
+                if state == "Paused" {
+                    if !paused { vm.pause() }
+                    took(mut c, "vmm_pause_vm", "", began)
+                    took(mut c, "pause_vm", "pause vm", began)
+                } else if state == "Resumed" {
+                    if paused { resume_vm(vm)? }
+                    took(mut c, "vmm_resume_vm", "", began)
+                    took(mut c, "resume_vm", "resume vm", began)
+                }
                 else { return fc.http.fault("state must be Paused or Resumed") }
             },
             "PUT actions" => {
                 let a = j.field("action_type")?.as_str()?
                 if a == "InstanceStart" { return fc.http.fault(PRE_BOOT_ONLY) }
+                if a == "FlushMetrics" { c.metrics.flush(vm, std.perf.now_ns()); return fc.http.ok() }
                 if a != "SendCtrlAltDel" { return fc.http.fault("action $a is unknown or not supported yet") }
                 let queued = vm.devices.with { mut d => d.keyboard.ctrl_alt_del() }
                 if !queued { return fc.http.fault("Internal VMM error: the keyboard buffer is full") }
@@ -201,7 +239,11 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
                 let kind = j.str_or("snapshot_type", "Full")?
                 if kind != "Full" && kind != "Diff" { return fc.http.fault("snapshot_type must be Full or Diff") }
                 let path = j.field("snapshot_path")?.as_str()?
+                let began = std.perf.now_ns()
                 fc.snapshot.create(vm, c, path, j.field("mem_file_path")?.as_str()?, kind == "Diff", j.bool_or("sync_snapshot_files", true)?)?
+                let name = if kind == "Diff" { "diff" } else { "full" }
+                took(mut c, "vmm_${name}_create_snapshot", "", began)
+                took(mut c, "${name}_create_snapshot", "create $name snapshot", began)
             },
             "PATCH drives" => { match_id(j, "drive_id", id)?; update_drive(vm, mut c, j, id)? },
             "PATCH network-interfaces" => { match_id(j, "iface_id", id)?; update_iface(vm, mut c, j, id)? },
@@ -222,7 +264,7 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
             },
             "GET balloon" => return if id == "statistics" { balloon_stats(vm) } else { unknown(r) },
             "PUT boot-source" | "PUT machine-config" | "PATCH machine-config" | "PUT drives" | "PUT network-interfaces"
-                | "PUT vsock" | "PUT entropy" | "PUT balloon" => return fc.http.fault(PRE_BOOT_ONLY),
+                | "PUT vsock" | "PUT entropy" | "PUT balloon" | "PUT logger" | "PUT metrics" | "PUT serial" => return fc.http.fault(PRE_BOOT_ONLY),
             _ => return unknown(r),
         }
         fc.http.ok()
@@ -352,7 +394,17 @@ fn event_loop(vm: fc.vmm.Vm, mut c: fc.config.Config, mut api: fc.http.Server) n
         for (net, at) in taps { if p.ready(at) != 0 { ready.push(net) } }
         let slots = vm.devices.with { mut d => serve_devices(mut d, p, ready, m, std.perf.now_ns()) }
         for s in slots { vm.interrupt(s) }
-        for (fd, r) in api.receive(p) { api.reply(fd, after_boot(vm, mut c, r)) }
+        for (fd, r) in api.receive(p) {
+            let a = after_boot(vm, mut c, r)
+            note(mut c, r, a)
+            api.reply(fd, a)
+        }
+        let ending = vm.ending.load(.SeqCst)
+        if ending != 0 {
+            c.metrics.flush(vm, std.perf.now_ns())
+            vm.stop((ending - 1).to_i32(), "")
+        }
+        if c.metrics.is_due(std.perf.now_ns()) { c.metrics.flush(vm, std.perf.now_ns()) }
     }
 }
 

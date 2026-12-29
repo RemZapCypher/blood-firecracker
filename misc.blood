@@ -3,42 +3,45 @@ namespace fc.misc
 
 const MAX_ENTROPY: u64 = 65536
 
-pub struct Rng { t: fc.virtio.Transport, limiter: fc.limiter.Limiter }
+pub struct Rng { counts: fc.metrics.Counters, t: fc.virtio.Transport, limiter: fc.limiter.Limiter }
 
-pub fn Rng.new(limiter: fc.limiter.Limiter) -> Rng { Rng { t: fc.virtio.Transport.new(4, 0, [], 1), limiter } }
+pub fn Rng.new(limiter: fc.limiter.Limiter) -> Rng { Rng { counts: fc.metrics.new(fc.metrics.ENTROPY), t: fc.virtio.Transport.new(4, 0, [], 1), limiter } }
 
 /// Fills queued buffers with host randomness; answers whether to interrupt.
 pub fn Rng.process(mut r: Rng, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     if !r.t.is_active() { return false }
+    r.counts.add(fc.metrics.ENTROPY_ENTROPY_EVENT_COUNT, 1)
     let q = r.t.queues[0]
     let served = false
     let broken = false
     try {
         while q.pop(m)? is .Some(c) {
             let w = fc.virtio.windows(m, c.segs)
-            if !r.limiter.consume(std.num.min(fc.virtio.total_len(w), MAX_ENTROPY), now) { q.unpop(); break }
+            if !r.limiter.consume(std.num.min(fc.virtio.total_len(w), MAX_ENTROPY), now) { q.unpop(); r.counts.add(fc.metrics.ENTROPY_ENTROPY_RATE_LIMITER_THROTTLED, 1); break }
             let written: u64 = 0
             for i in 0..w.len() {
                 let want = std.num.min(w[i].len, MAX_ENTROPY - written)
                 if !c.segs[i].write || want == 0 { break }
                 let got = fc.sys.Sys.getrandom(w[i].addr, want, 0) ?? 0
-                if got <= 0 { break }
+                if got <= 0 { r.counts.add(fc.metrics.ENTROPY_HOST_RNG_FAILS, 1); break }
                 written += got.to_u64()
                 if got.to_u64() < w[i].len { break }
             }
+            r.counts.add(fc.metrics.ENTROPY_ENTROPY_BYTES, written)
             q.push_used(m, c.head, written.to_u32())?
             served = true
         }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
     r.t.queues[0] = q
     if served { r.t.mark_used() }
-    if broken { r.t.break_down() }
+    if broken { r.t.break_down(); r.counts.add(fc.metrics.ENTROPY_ENTROPY_EVENT_FAILS, 1) }
     served || broken
 }
 
 pub const PAGES_PER_MIB: u64 = 256
 
 pub struct Balloon {
+    counts: fc.metrics.Counters,
     t: fc.virtio.Transport, amount_mib: u64, deflate_on_oom: bool,
     /// Seconds between statistics requests; 0 turns the statistics queue off.
     interval_s: u64,
@@ -52,7 +55,7 @@ pub fn Balloon.new(amount_mib: u64, deflate_on_oom: bool, interval_s: u64) -> Ba
     let t = fc.virtio.Transport.new(5, features, Vec.filled(8, 0), if interval_s > 0 { 3 } else { 2 })
     t.writable_from = 4
     t.writable_to = 8
-    let b = Balloon { t, amount_mib, deflate_on_oom, interval_s, stats: [] }
+    let b = Balloon { counts: fc.metrics.new(fc.metrics.BALLOON), t, amount_mib, deflate_on_oom, interval_s, stats: [] }
     b.set_target(amount_mib)
     b
 }
@@ -73,6 +76,7 @@ pub fn Balloon.actual_pages(b: Balloon) -> u64 { b.t.read(0x104, 4) }
 
 pub fn Balloon.process(mut b: Balloon, m: fc.mem.GuestMemory, index: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     if !b.t.is_active() || index >= b.t.queues.len() { return false }
+    b.counts.add([fc.metrics.BALLOON_INFLATE_COUNT, fc.metrics.BALLOON_DEFLATE_COUNT, fc.metrics.BALLOON_STATS_UPDATES_COUNT][index], 1)
     let q = b.t.queues[index]
     let served = false
     let broken = false
@@ -94,7 +98,7 @@ pub fn Balloon.process(mut b: Balloon, m: fc.mem.GuestMemory, index: u64) -> boo
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
     b.t.queues[index] = q
     if served { b.t.mark_used() }
-    if broken { b.t.break_down() }
+    if broken { b.t.break_down(); b.counts.add(fc.metrics.BALLOON_EVENT_FAILS, 1) }
     served || broken
 }
 

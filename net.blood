@@ -14,6 +14,7 @@ const F_MTU: u64 = 8
 const F_MAC: u64 = 32
 
 pub struct Net {
+    counts: fc.metrics.Counters,
     t: fc.virtio.Transport, id: str, tap: i32, iov: fc.sys.Raw,
     rx_limiter: fc.limiter.Limiter, tx_limiter: fc.limiter.Limiter,
     /// The receive queue lacks room for a whole frame: leave frames in the TAP until it has.
@@ -46,7 +47,7 @@ pub fn open(id: str, tap_name: str, mac: Option<[u8; 6]>, mtu: Option<u64>, mmds
     let t = fc.virtio.Transport.new(1, features, move config, 2)
     t.writable_to = 6
     Net {
-        t, id: id.clone(), tap: fd, iov: fc.sys.alloc(65536)?, rx_limiter: rx, tx_limiter: tx,
+        counts: fc.metrics.new(fc.metrics.NET), t, id: id.clone(), tap: fd, iov: fc.sys.alloc(65536)?, rx_limiter: rx, tx_limiter: tx,
         mmds: if mmds is .Some(ip) { [fc.tcp.new(ip)] } else { [] },
     }
 }
@@ -72,6 +73,7 @@ fn Net.put_iov(n: Net, i: u64, addr: u64, len: u64) needs { std.Unsafe } {
 /// Sends every queued frame; answers whether to interrupt.
 pub fn Net.transmit(mut n: Net, m: fc.mem.GuestMemory, store: fc.mmds.Store, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     if !n.t.is_active() { return false }
+    n.counts.add(fc.metrics.NET_TX_QUEUE_EVENT_COUNT, 1)
     let q = n.t.queues[TX]
     let served = false
     let broken = false
@@ -84,18 +86,19 @@ pub fn Net.transmit(mut n: Net, m: fc.mem.GuestMemory, store: fc.mmds.Store, now
             if readable && n.detour(w, store, now) {
                 // The metadata service took it.
             } else if readable && len > HEADER && len <= MAX_FRAME {
-                if !n.tx_limiter.consume(len, now) { q.unpop(); break }
+                if !n.tx_limiter.consume(len, now) { q.unpop(); n.counts.add(fc.metrics.NET_TX_RATE_LIMITER_THROTTLED, 1); break }
                 for i in 0..w.len() { n.put_iov(i, w[i].addr, w[i].len) }
                 // A TAP that is down or full drops the frame, as a wire would.
-                let _ = fc.sys.Sys.writev(n.tap, n.iov.addr, w.len().to_i32()) ?? -1
-            }
+                if (fc.sys.Sys.writev(n.tap, n.iov.addr, w.len().to_i32()) ?? -1) < 0 { n.counts.add(fc.metrics.NET_TAP_WRITE_FAILS, 1) }
+                else { n.counts.add(fc.metrics.NET_TX_BYTES_COUNT, len); n.counts.add(fc.metrics.NET_TX_PACKETS_COUNT, 1); n.counts.add(fc.metrics.NET_TX_COUNT, 1) }
+            } else { n.counts.add(fc.metrics.NET_TX_MALFORMED_FRAMES, 1) }
             q.push_used(m, c.head, 0)?
             served = true
         }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
     n.t.queues[TX] = q
     if served { n.t.mark_used() }
-    if broken { n.t.break_down() }
+    if broken { n.t.break_down(); n.counts.add(fc.metrics.NET_EVENT_FAILS, 1) }
     served || broken
 }
 
@@ -154,7 +157,7 @@ pub fn Net.receive(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
         }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
     if served { n.t.mark_used() }
-    if broken { n.t.break_down() }
+    if broken { n.t.break_down(); n.counts.add(fc.metrics.NET_EVENT_FAILS, 1) }
     served || broken
 }
 
@@ -185,10 +188,10 @@ fn Net.receive_one(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
         lens.push(len)
         room += len
     }
-    if room < need && (merge || heads.len() == 0) { n.starved = true; return false }
+    if room < need && (merge || heads.len() == 0) { n.starved = true; n.counts.add(fc.metrics.NET_NO_RX_AVAIL_BUFFER, 1); return false }
     n.starved = false
     // The size is unknown before the read, so a limited queue is charged one MTU up front.
-    if !n.rx_limiter.consume(1514, now) { return false }
+    if !n.rx_limiter.consume(1514, now) { n.counts.add(fc.metrics.NET_RX_RATE_LIMITER_THROTTLED, 1); return false }
     let own: Option<Vec<u8>> = .None
     if n.mmds.len() > 0 { own = n.mmds[0].next_frame(now) }
     let got: u64 = 0
@@ -208,6 +211,9 @@ fn Net.receive_one(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
         done.push_used(m, heads[i], part.to_u32())?
         left -= part
     }
+    n.counts.add(fc.metrics.NET_RX_BYTES_COUNT, got)
+    n.counts.add(fc.metrics.NET_RX_PACKETS_COUNT, 1)
+    n.counts.add(fc.metrics.NET_RX_COUNT, 1)
     done.next_avail = done.next_avail.wrapping_add(used.to_u16())
     n.t.queues[RX] = done
     true
