@@ -1,0 +1,53 @@
+/// Token-bucket rate limiting, from `vmm/src/rate_limiter`.
+namespace fc.limiter
+
+/// `size` tokens refill every `refill_ns`; `burst` tokens are spent first and never refill.
+/// A zero size means no limit.
+@derive(Copy, Eq, Show)
+pub struct Bucket { size: u64 = 0, burst: u64 = 0, refill_ns: u64 = 0, tokens: u64 = 0, last_ns: u64 = 0 }
+
+pub fn Bucket.new(size: u64, burst: u64, refill_ms: u64) -> Bucket {
+    if size == 0 || refill_ms == 0 { return Bucket {} }
+    Bucket { size, burst, refill_ns: refill_ms * 1000000, tokens: size }
+}
+
+fn Bucket.refill(mut b: Bucket, now: u64) {
+    if b.last_ns == 0 { b.last_ns = now }
+    let elapsed = now - std.num.min(b.last_ns, now)
+    if elapsed >= b.refill_ns { b.tokens = b.size; b.last_ns = now; return }
+    // Floating point keeps size * elapsed from overflowing; whole tokens only are credited.
+    let gained = (b.size.to_f64() * elapsed.to_f64() / b.refill_ns.to_f64()).to_u64()
+    if gained > 0 {
+        b.tokens = std.num.min(b.size, b.tokens + gained)
+        b.last_ns = now
+    }
+}
+
+/// Whether `n` tokens can be spent. A request larger than the bucket passes once the bucket is
+/// full, and empties it, so that it can never wait forever.
+fn Bucket.allows(b: Bucket, n: u64) -> bool {
+    b.size == 0 || n <= b.burst || n - b.burst <= b.tokens || (n > b.size && b.tokens == b.size)
+}
+
+fn Bucket.spend(mut b: Bucket, n: u64) {
+    if b.size == 0 { return }
+    let from_burst = std.num.min(n, b.burst)
+    b.burst -= from_burst
+    b.tokens -= std.num.min(n - from_burst, b.tokens)
+}
+
+/// A device's limits. `blocked` says its queue holds work that ran out of tokens.
+@derive(Copy)
+pub struct Limiter { bandwidth: Bucket = Bucket {}, ops: Bucket = Bucket {}, blocked: bool = false }
+
+/// Spends one operation of `bytes`, or marks the limiter blocked and spends nothing.
+pub fn Limiter.consume(mut l: Limiter, bytes: u64, now: u64) -> bool {
+    if l.bandwidth.size == 0 && l.ops.size == 0 { return true }
+    l.bandwidth.refill(now)
+    l.ops.refill(now)
+    l.blocked = !(l.ops.allows(1) && l.bandwidth.allows(bytes))
+    if l.blocked { return false }
+    l.ops.spend(1)
+    l.bandwidth.spend(bytes)
+    true
+}

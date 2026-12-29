@@ -1,0 +1,309 @@
+/// The event loop: API requests, console input, and every device wait that is not a guest exit.
+/// From `rpc_interface.rs`, `api_server` and the event manager's subscribers.
+namespace fc.control
+
+const POST_BOOT_ONLY: str = "The requested operation is not supported before starting the microVM."
+const PRE_BOOT_ONLY: str = "The requested operation is not supported after starting the microVM."
+
+/// Serves the API until an `InstanceStart` builds a microVM; the caller then runs it.
+pub fn configure(mut c: fc.config.Config, mut api: fc.http.Server) -> fc.vmm.Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    let p = fc.sys.PollSet.new()?
+    loop {
+        p.clear()
+        api.watch(mut p)
+        p.wait(1000)
+        for (fd, r) in api.receive(p) {
+            if r.method == "PUT" && r.path == "/actions" && action(r.body) == "InstanceStart" {
+                try {
+                    let vm = fc.vmm.build(c)?
+                    api.reply(fd, fc.http.ok())
+                    return vm
+                } catch { fc.sys.Error { what } => api.reply(fd, fc.http.fault("Start microvm error: $what")) }
+                continue
+            }
+            api.reply(fd, before_boot(mut c, r))
+        }
+        continue
+    }
+}
+
+fn action(body: str) -> str {
+    try { std.json.Cursor.new(std.bytes.of_str(body)).field("action_type")?.as_str()? } catch { std.json.Bad { .. } => "" }
+}
+
+/// Splits a path into its resource and the id after it.
+fn target(path: str) -> (str, str) {
+    let parts: Vec<str> = []
+    for s in std.text.split(path, "/") { if s != "" { parts.push(s.clone()) } }
+    (if parts.len() > 0 { parts[0].clone() } else { "" }, if parts.len() > 1 { parts[1].clone() } else { "" })
+}
+
+/// Answers what reads the same before and after boot.
+fn read_only(c: fc.config.Config, r: fc.http.Request, state: str) -> Option<fc.http.Reply> {
+    if r.method != "GET" { return .None }
+    if r.body.len() > 0 { return .Some(fc.http.fault("GET request cannot have a body.")) }
+    let v = fc.vmm.VERSION
+    let (what, id) = target(r.path)
+    if what == "vm" && id == "config" { return .Some(fc.http.data(c.json())) }
+    if id != "" { return .None }
+    match what {
+        "" => .Some(fc.http.data("{\"id\":${fc.config.quote(c.id)},\"state\":\"$state\",\"vmm_version\":\"$v\",\"app_name\":\"Firecracker\"}")),
+        "version" => .Some(fc.http.data("{\"firecracker_version\":\"$v\"}")),
+        "machine-config" => .Some(fc.http.data(c.machine_json())),
+        "balloon" => .Some(if c.balloon is .Some(b) { fc.http.data(b.json()) } else { fc.http.fault("Balloon config error: No balloon device found.") }),
+        _ => .None,
+    }
+}
+
+fn unknown(r: fc.http.Request) -> fc.http.Reply { fc.http.fault("Invalid request method and/or path: ${r.method} ${r.path}.") }
+
+/// Runs a body handler, turning its failures into faults.
+fn malformed() -> fc.http.Reply { fc.http.fault("An error occurred when deserializing the json body of a request: a field is missing, or has the wrong type, or the JSON is malformed.") }
+
+pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply {
+    if read_only(c, r, "Not started") is .Some(reply) { return reply }
+    if r.method != "GET" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
+    let (what, id) = target(r.path)
+    let j = std.json.Cursor.new(std.bytes.of_str(r.body))
+    try {
+        match "${r.method} $what" {
+            "PUT boot-source" => c.set_boot(j)?,
+            "PUT machine-config" => c.set_machine(j, true)?,
+            "PATCH machine-config" => c.set_machine(j, false)?,
+            "PUT drives" => { match_id(j, "drive_id", id)?; c.put_drive(j)? },
+            "PUT network-interfaces" => { match_id(j, "iface_id", id)?; c.put_iface(j)? },
+            "PUT vsock" => c.set_vsock(j)?,
+            "PUT entropy" => c.set_entropy(j)?,
+            "PUT balloon" => c.set_balloon(j)?,
+            "PUT actions" => {
+                let a = j.field("action_type")?.as_str()?
+                return fc.http.fault(if a == "SendCtrlAltDel" || a == "FlushMetrics" { POST_BOOT_ONLY } else { "unknown action $a" })
+            },
+            "PATCH vm" | "PATCH drives" | "PATCH network-interfaces" | "PATCH balloon" | "GET balloon" =>
+                return fc.http.fault(POST_BOOT_ONLY),
+            _ => return unknown(r),
+        }
+        fc.http.ok()
+    } catch {
+        std.json.Bad { .. } => malformed(),
+        fc.sys.Error { what } => fc.http.fault(what),
+    }
+}
+
+/// Checks the id in the path against the one in the body.
+fn match_id(j: std.json.Cursor, name: str, id: str) fails { std.json.Bad, fc.sys.Error } {
+    if id == "" { fail fc.sys.Error { what: "The ID cannot be empty." } }
+    if j.field(name)?.as_str()? != id { fail fc.sys.Error { what: "The id from the path does not match the id from the body!" } }
+}
+
+fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let paused = vm.gate.paused.load(.SeqCst)
+    if read_only(c, r, if paused { "Paused" } else { "Running" }) is .Some(reply) { return reply }
+    if r.method != "GET" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
+    let (what, id) = target(r.path)
+    let j = std.json.Cursor.new(std.bytes.of_str(r.body))
+    try {
+        match "${r.method} $what" {
+            "PATCH vm" => {
+                let state = j.field("state")?.as_str()?
+                if state == "Paused" { if !paused { vm.pause() } }
+                else if state == "Resumed" { if paused { vm.resume() } }
+                else { return fc.http.fault("state must be Paused or Resumed") }
+            },
+            "PUT actions" => {
+                let a = j.field("action_type")?.as_str()?
+                if a == "InstanceStart" { return fc.http.fault(PRE_BOOT_ONLY) }
+                if a != "SendCtrlAltDel" { return fc.http.fault("action $a is unknown or not supported yet") }
+                let queued = vm.devices.with { mut d => d.keyboard.ctrl_alt_del() }
+                if !queued { return fc.http.fault("Internal VMM error: the keyboard buffer is full") }
+                fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD)
+            },
+            "PATCH drives" => { match_id(j, "drive_id", id)?; update_drive(vm, mut c, j, id)? },
+            "PATCH network-interfaces" => { match_id(j, "iface_id", id)?; update_iface(vm, mut c, j, id)? },
+            "PATCH balloon" => return update_balloon(vm, mut c, j, id)?,
+            "GET balloon" => return if id == "statistics" { balloon_stats(vm) } else { unknown(r) },
+            "PUT boot-source" | "PUT machine-config" | "PATCH machine-config" | "PUT drives" | "PUT network-interfaces"
+                | "PUT vsock" | "PUT entropy" | "PUT balloon" => return fc.http.fault(PRE_BOOT_ONLY),
+            _ => return unknown(r),
+        }
+        fc.http.ok()
+    } catch {
+        std.json.Bad { .. } => malformed(),
+        fc.sys.Error { what } => fc.http.fault(what),
+    }
+}
+
+fn update_drive(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
+    for i in 0..c.drives.len() {
+        if c.drives[i].id != id { continue }
+        let rates = fc.config.read_rates(j.opt_field("rate_limiter")?, c.drives[i].rates)?
+        if j.opt_str("path_on_host")? is .Some(path) {
+            let fresh = fc.block.open(id, path, c.drives[i].read_only, false, fc.limiter.Limiter {})?
+            vm.devices.with { mut d => d.blocks[i].adopt(fresh) }
+            c.drives[i].path = path
+            vm.interrupt(i)
+        }
+        if j.opt_field("rate_limiter")? is .Some(_) {
+            c.drives[i].rates = rates
+            vm.devices.with { mut d => d.blocks[i].limiter = rates.limiter() }
+            serve(vm, i, 0)
+        }
+        return
+    }
+    fail fc.sys.Error { what: "Drive config error: Unable to patch the block device: no drive $id" }
+}
+
+fn update_iface(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
+    for i in 0..c.ifaces.len() {
+        if c.ifaces[i].id != id { continue }
+        let rx = fc.config.read_rates(j.opt_field("rx_rate_limiter")?, c.ifaces[i].rx)?
+        let tx = fc.config.read_rates(j.opt_field("tx_rate_limiter")?, c.ifaces[i].tx)?
+        c.ifaces[i].rx = rx
+        c.ifaces[i].tx = tx
+        vm.devices.with { mut d => d.nets[i].rx_limiter = rx.limiter(); d.nets[i].tx_limiter = tx.limiter() }
+        serve(vm, c.drives.len() + i, 1)
+        return
+    }
+    fail fc.sys.Error { what: "Network config error: Unable to update the net device: no interface $id" }
+}
+
+/// Looks at a queue again, as after a change to its limits.
+fn serve(vm: fc.vmm.Vm, slot: u64, queue: u64) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let m = vm.mem
+    let irq = vm.devices.with { mut d => let s = d.slots[slot]; d.notify(s, m, queue, std.perf.now_ns()) }
+    if irq { vm.interrupt(slot) }
+}
+
+fn balloon_slot(c: fc.config.Config) -> u64 { c.drives.len() + c.ifaces.len() }
+
+fn update_balloon(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) -> fc.http.Reply needs { fc.sys.Sys, fc.kvm.Kvm } fails { std.json.Bad } {
+    let .Some(b) = c.balloon else { return fc.http.fault("Balloon update error: No balloon device found.") }
+    let next = fc.config.BalloonConfig { amount_mib: b.amount_mib, deflate_on_oom: b.deflate_on_oom, interval_s: b.interval_s }
+    if id == "statistics" {
+        let s = j.field("stats_polling_interval_s")?.as_u64()?
+        if (s == 0) != (next.interval_s == 0) { return fc.http.fault("Balloon update error: Statistics cannot be enabled/disabled after activation.") }
+        next.interval_s = s
+        vm.devices.with { mut d => d.balloons[0].interval_s = s; d.balloons[0].next_poll_ns = 0 }
+    } else if id == "" {
+        let mib = j.field("amount_mib")?.as_u64()?
+        if mib > c.mem_mib { return fc.http.fault("Balloon update error: Amount of pages requested cannot be bigger than the guest memory") }
+        next.amount_mib = mib
+        vm.devices.with { mut d => d.balloons[0].resize(mib) }
+        vm.interrupt(balloon_slot(c))
+    } else { return fc.http.fault("unknown balloon resource $id") }
+    c.balloon = .Some(next)
+    fc.http.ok()
+}
+
+/// The names of the statistics a balloon driver reports, by tag.
+const STAT_NAMES: [str; 10] = [
+    "swap_in", "swap_out", "major_faults", "minor_faults", "free_memory", "total_memory",
+    "available_memory", "disk_caches", "hugetlb_allocations", "hugetlb_failures",
+]
+
+fn balloon_stats(vm: fc.vmm.Vm) -> fc.http.Reply {
+    vm.devices.with { mut d =>
+        if d.balloons.len() == 0 || d.balloons[0].interval_s == 0 {
+            fc.http.fault("Balloon config error: Statistics for the balloon device are not enabled")
+        } else {
+            let actual = d.balloons[0].actual_pages()
+            let target = d.balloons[0].amount_mib * fc.misc.PAGES_PER_MIB
+            let out = "{\"target_pages\":$target,\"actual_pages\":$actual,\"target_mib\":${target / 256},\"actual_mib\":${actual / 256}"
+            for (tag, value) in d.balloons[0].stats {
+                if tag.to_u64() < STAT_NAMES.len() { out.push(",\"${STAT_NAMES[tag.to_u64()]}\":$value") }
+            }
+            out.push("}")
+            fc.http.data(out)
+        }
+    }
+}
+
+/// Runs the microVM: vCPUs `i` and up on their own tasks, the event loop on the caller's.
+pub fn run(i: u64, vm: fc.vmm.Vm, mut c: fc.config.Config, mut api: fc.http.Server) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe, std.tasks.Tasks } {
+    if i == vm.vcpus.len() {
+        try { event_loop(vm, mut c, mut api)? } catch { fc.sys.Error { what } => vm.stop(1, what) }
+        return
+    }
+    scope {
+        let t = fork { vm.run_vcpu(vm.vcpus[i]) }
+        run(i + 1, vm, mut c, mut api)
+        t.join_ok()
+    }
+}
+
+fn event_loop(vm: fc.vmm.Vm, mut c: fc.config.Config, mut api: fc.http.Server) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    let p = fc.sys.PollSet.new()?
+    let buf = fc.sys.alloc(4096)?
+    let input_open = true
+    let m = vm.mem
+    while true {
+        p.clear()
+        let woken = p.add(vm.wake, fc.sys.POLLIN)
+        let room = if input_open { vm.devices.with { mut d => d.uart.room() } } else { 0 }
+        let input = if room > 0 { p.add(0, fc.sys.POLLIN) } else { 0 }
+        api.watch(mut p)
+        let taps: Vec<(u64, u64)> = []
+        let timeout = vm.devices.with { mut d => watch_devices(mut d, mut p, mut taps) }
+        // With a full FIFO, input stays in the host's buffer until the guest reads.
+        p.wait(if input_open && room == 0 { 10 } else { timeout })
+
+        if p.ready(woken) != 0 { let _ = fc.sys.Sys.read(vm.wake, buf.addr, 8) ?? 0 }
+        if room > 0 && p.ready(input) != 0 { input_open = feed_console(vm, buf, room) }
+        let ready: Vec<u64> = []
+        for (net, at) in taps { if p.ready(at) != 0 { ready.push(net) } }
+        let slots = vm.devices.with { mut d => serve_devices(mut d, p, ready, m, std.perf.now_ns()) }
+        for s in slots { vm.interrupt(s) }
+        for (fd, r) in api.receive(p) { api.reply(fd, after_boot(vm, mut c, r)) }
+    }
+}
+
+/// Adds what the devices wait for to `p`, and answers how long to wait at most.
+fn watch_devices(mut d: fc.vmm.Devices, mut p: fc.sys.PollSet, mut taps: Vec<(u64, u64)>) -> i32 needs { std.Unsafe } {
+    let timeout: i32 = 1000
+    for i in 0..d.nets.len() {
+        if d.nets[i].wants_rx() { taps.push((i, p.add(d.nets[i].tap, fc.sys.POLLIN))) }
+        if d.nets[i].rx_limiter.blocked || d.nets[i].tx_limiter.blocked { timeout = 5 }
+    }
+    for i in 0..d.vsocks.len() {
+        d.vsocks[i].watch(mut p)
+        if d.vsocks[i].is_timing() { timeout = std.num.min(timeout, 100) }
+    }
+    for b in d.blocks { if b.limiter.blocked { timeout = 5 } }
+    for r in d.rngs { if r.limiter.blocked { timeout = 5 } }
+    for b in d.balloons { if b.interval_s > 0 { timeout = std.num.min(timeout, 500) } }
+    timeout
+}
+
+/// Moves whatever arrived, retries what ran out of tokens; answers the slots to interrupt.
+fn serve_devices(mut d: fc.vmm.Devices, p: fc.sys.PollSet, ready: Vec<u64>, m: fc.mem.GuestMemory, now: u64) -> Vec<u64> needs { fc.sys.Sys, std.Unsafe } {
+    let out: Vec<u64> = []
+    for n in 0..d.slots.len() {
+        let i = d.slots[n].index
+        let irq = match d.slots[n].kind {
+            .Block => d.blocks[i].limiter.blocked && d.blocks[i].process(m, now),
+            .Net => {
+                let sent = d.nets[i].tx_limiter.blocked && d.nets[i].transmit(m, now)
+                let due = d.nets[i].rx_limiter.blocked
+                for r in ready { if r == i { due = true } }
+                let got = due && d.nets[i].receive(m, now)
+                sent || got
+            },
+            .Balloon => d.balloons[i].tick(m, now),
+            .Vsock => d.vsocks[i].poll(p, m, now),
+            .Entropy => d.rngs[i].limiter.blocked && d.rngs[i].process(m, now),
+        }
+        if irq { out.push(n) }
+    }
+    d.wake = false
+    out
+}
+
+/// Passes standard input to the serial port; answers whether it is still open.
+fn feed_console(vm: fc.vmm.Vm, buf: fc.sys.Raw, room: u64) -> bool needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let got = fc.sys.Sys.read(0, buf.addr, room) ?? 0
+    if got <= 0 { return false }
+    let data = buf.sub(0, got.to_u64()).to_vec()
+    let irq = vm.devices.with { mut d => d.uart.receive(data) }
+    if irq { fc.kvm.pulse(vm.fd, fc.layout.GSI_COM1) }
+    true
+}

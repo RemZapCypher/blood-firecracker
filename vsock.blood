@@ -1,0 +1,454 @@
+/// The virtio socket device, from `devices/virtio/vsock`: guest AF_VSOCK connections carried over
+/// host Unix sockets. A guest connection to host port P opens `<path>_P`; a host program connects
+/// to `<path>` and asks for a guest port with a `CONNECT <port>` line.
+namespace fc.vsock
+
+const RX: u64 = 0
+const TX: u64 = 1
+const HEADER: u64 = 44
+const HOST_CID: u64 = 2
+const BUF_ALLOC: u32 = 65536
+const CREDIT_THRESHOLD: u32 = 4096
+const MAX_CONNS: u64 = 1023
+const TIMEOUT_NS: u64 = 2000000000
+const HOST_PORTS: u32 = 1073741824
+
+const REQUEST: u16 = 1
+const RESPONSE: u16 = 2
+const RST: u16 = 3
+const SHUTDOWN: u16 = 4
+const RW: u16 = 5
+const CREDIT_UPDATE: u16 = 6
+const CREDIT_REQUEST: u16 = 7
+
+/// What a connection owes the guest, sent when the receive queue has room.
+const OWE_REQUEST: u8 = 1
+const OWE_RESPONSE: u8 = 2
+const OWE_RST: u8 = 4
+const OWE_DATA: u8 = 8
+const OWE_CREDIT: u8 = 16
+
+@derive(Copy, Eq, Show)
+enum State { LocalInit, PeerInit, Established, LocalClosed, PeerClosed, Killed }
+
+struct Conn {
+    fd: i32, local_port: u32, peer_port: u32, state: State, owes: u8,
+    /// Which directions the guest shut down.
+    recv_off: bool = false, send_off: bool = false,
+    /// Bytes the host socket would not take yet.
+    backlog: Vec<u8>,
+    fwd_cnt: u32 = 0, told_fwd_cnt: u32 = 0,
+    peer_alloc: u32 = 0, peer_fwd_cnt: u32 = 0, rx_cnt: u32 = 0,
+    expiry: u64 = 0,
+    polled: Option<u64> = .None,
+}
+
+/// A host program that has connected but not yet named a guest port.
+struct Pending { fd: i32, line: Vec<u8>, polled: Option<u64> = .None }
+
+/// A packet header, less the CIDs, which are fixed.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    src_port: u32, dst_port: u32, len: u32 = 0, op: u16, flags: u32 = 0,
+    buf_alloc: u32 = 0, fwd_cnt: u32 = 0,
+}
+
+pub struct Vsock {
+    t: fc.virtio.Transport, cid: u64, path: str, listener: i32, iov: fc.sys.Raw,
+    conns: Vec<Conn>, pending: Vec<Pending>,
+    /// Resets owed for ports with no connection: (local, peer).
+    resets: Vec<(u32, u32)>,
+    last_port: u32,
+    polled: Option<u64> = .None,
+}
+
+pub fn open(cid: u64, path: str) -> Vsock needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let config: Vec<u8> = []
+    config.push_u64_le(cid)
+    Vsock {
+        t: fc.virtio.Transport.new(19, 0, move config, 3), cid, path: path.clone(),
+        listener: fc.sys.unix_listen(path)?, iov: fc.sys.alloc(16384)?,
+        conns: [], pending: [], resets: [], last_port: HOST_PORTS - 1,
+    }
+}
+
+fn close(fd: i32) needs { fc.sys.Sys } { let _ = fc.sys.Sys.close(fd) ?? -1 }
+
+pub fn Vsock.reset(mut v: Vsock) needs { fc.sys.Sys } {
+    for c in v.conns { close(c.fd) }
+    for p in v.pending { close(p.fd) }
+    v.conns.clear()
+    v.pending.clear()
+    v.resets.clear()
+}
+
+fn Vsock.find(v: Vsock, local: u32, peer: u32) -> Option<u64> {
+    for i in 0..v.conns.len() {
+        if v.conns[i].local_port == local && v.conns[i].peer_port == peer { return .Some(i) }
+    }
+    .None
+}
+
+fn Conn.credit(c: Conn) -> u32 {
+    let in_flight = c.rx_cnt.wrapping_sub(c.peer_fwd_cnt)
+    c.peer_alloc - std.num.min(in_flight, c.peer_alloc)
+}
+
+fn Conn.kill(mut c: Conn) { c.state = .Killed; c.owes = OWE_RST; c.backlog.clear() }
+
+/// Tells the guest about freed buffer space before it thinks there is none left.
+fn Conn.note_credit(mut c: Conn) {
+    let unseen = c.fwd_cnt.wrapping_sub(c.told_fwd_cnt)
+    if unseen > BUF_ALLOC - CREDIT_THRESHOLD { c.owes |= OWE_CREDIT }
+}
+
+fn Conn.header(c: Conn, op: u16) -> Header {
+    Header { src_port: c.local_port, dst_port: c.peer_port, op, buf_alloc: BUF_ALLOC, fwd_cnt: c.fwd_cnt }
+}
+
+/// Sends as much as the host socket takes now; fails the connection on an error.
+fn Conn.send(c: Conn, data: fc.sys.Raw) -> Option<u64> needs { fc.sys.Sys } {
+    let done: u64 = 0
+    while done < data.len {
+        try {
+            let n = fc.sys.Sys.send(c.fd, data.addr + done, data.len - done, 0x4000)?
+            done += n.to_u64()
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { return .Some(done) }
+                if code != std.os.EINTR { return .None }
+            },
+        }
+    }
+    .Some(done)
+}
+
+/// Writes the backlog out, through the scratch window `buf`.
+fn Conn.flush(mut c: Conn, buf: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } {
+    while c.backlog.len() > 0 {
+        let n = std.num.min(c.backlog.len(), buf.len)
+        buf.put_bytes(0, c.backlog[0..n])
+        let .Some(sent) = c.send(buf.sub(0, n)) else { c.kill(); return }
+        if sent == 0 { return }
+        c.backlog.consume(sent)
+        c.fwd_cnt = c.fwd_cnt.wrapping_add(sent.to_u32())
+    }
+    if c.state == .PeerClosed && c.recv_off && c.send_off { c.owes |= OWE_RST } else { c.note_credit() }
+}
+
+/// Forwards guest data, keeping what the host socket will not take. The guest may not have more
+/// than the advertised buffer in flight.
+fn Conn.forward(mut c: Conn, data: [fc.sys.Raw], len: u64) needs { fc.sys.Sys, std.Unsafe } {
+    let left = len
+    for w in data {
+        let part = w.sub(0, std.num.min(w.len, left))
+        left -= part.len
+        let sent: u64 = 0
+        if c.backlog.len() == 0 {
+            let .Some(n) = c.send(part) else { c.kill(); return }
+            sent = n
+            c.fwd_cnt = c.fwd_cnt.wrapping_add(n.to_u32())
+        }
+        if c.backlog.len() + (part.len - sent) > BUF_ALLOC.to_u64() { c.kill(); return }
+        for i in sent..part.len { c.backlog.push(part.get8(i)) }
+    }
+    c.note_credit()
+}
+
+/// Splits a chain into its header and its data windows.
+fn split(w: Vec<fc.sys.Raw>) -> Option<(fc.sys.Raw, Vec<fc.sys.Raw>)> {
+    if w.len() == 0 || w[0].len < HEADER { return .None }
+    let data: Vec<fc.sys.Raw> = []
+    if w[0].len > HEADER { data.push(w[0].sub(HEADER, w[0].len - HEADER)) }
+    for i in 1..w.len() { data.push(w[i]) }
+    .Some((w[0].sub(0, HEADER), data))
+}
+
+fn read_header(h: fc.sys.Raw) -> Header needs { std.Unsafe } {
+    Header {
+        src_port: h.get32(16), dst_port: h.get32(20), len: h.get32(24), op: h.get16(30),
+        flags: h.get32(32), buf_alloc: h.get32(36), fwd_cnt: h.get32(40),
+    }
+}
+
+fn write_header(w: fc.sys.Raw, cid: u64, h: Header) needs { std.Unsafe } {
+    w.put64(0, HOST_CID)
+    w.put64(8, cid)
+    w.put32(16, h.src_port)
+    w.put32(20, h.dst_port)
+    w.put32(24, h.len)
+    w.put16(28, 1)
+    w.put16(30, h.op)
+    w.put32(32, h.flags)
+    w.put32(36, h.buf_alloc)
+    w.put32(40, h.fwd_cnt)
+}
+
+/// Takes every packet the guest queued, then answers; true when the guest needs an interrupt.
+pub fn Vsock.process(mut v: Vsock, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    if !v.t.is_active() { return false }
+    let served = false
+    let broken = false
+    try {
+        let q = v.t.queues[TX]
+        while q.pop(m)? is .Some(c) {
+            if split(fc.virtio.windows(m, c.segs)) is .Some((h, data)) {
+                let known = h.get16(28) == 1 && h.get64(8) == HOST_CID && h.get64(0) == v.cid
+                let packet = read_header(h)
+                if h.get16(28) != 1 { v.resets.push((packet.dst_port, packet.src_port)) }
+                else if known && packet.len.to_u64() <= fc.virtio.total_len(data) { v.receive(packet, data, now) }
+            }
+            q.push_used(m, c.head, 0)?
+            served = true
+        }
+        v.t.queues[TX] = q
+        if v.deliver(m, now)? { served = true }
+    } catch { fc.virtio.BrokenQueue {} => { broken = true } }
+    if served { v.t.mark_used() }
+    if broken { v.t.break_down() }
+    served || broken
+}
+
+/// Handles one packet from the guest.
+fn Vsock.receive(mut v: Vsock, p: Header, data: Vec<fc.sys.Raw>, now: u64) needs { fc.sys.Sys, std.Unsafe } {
+    let .Some(i) = v.find(p.dst_port, p.src_port) else {
+        if p.op == REQUEST { v.connect(p) }
+        else if p.op != RST { v.resets.push((p.dst_port, p.src_port)) }
+        return
+    }
+    if p.op == RST { v.drop_conn(i); return }
+    v.conns[i].peer_alloc = p.buf_alloc
+    v.conns[i].peer_fwd_cnt = p.fwd_cnt
+    let state = v.conns[i].state
+    let open = state == .Established || (state == .PeerClosed && !v.conns[i].send_off)
+    match p.op {
+        RW => { if open && p.len > 0 { v.conns[i].forward(data, p.len.to_u64()) } },
+        RESPONSE => {
+            if state == .LocalInit {
+                v.conns[i].state = .Established
+                v.conns[i].expiry = 0
+                let line = std.bytes.of_str("OK ${v.conns[i].local_port}\n")
+                v.iov.put_bytes(0, line)
+                let sent = v.conns[i].send(v.iov.sub(0, line.len())) ?? 0
+                if sent != line.len() { v.conns[i].kill() }
+            }
+        },
+        SHUTDOWN => {
+            if state == .Established || state == .PeerClosed {
+                v.conns[i].state = .PeerClosed
+                if p.flags & 1 != 0 { v.conns[i].recv_off = true }
+                if p.flags & 2 != 0 { v.conns[i].send_off = true }
+                if v.conns[i].recv_off && v.conns[i].send_off {
+                    if v.conns[i].backlog.len() == 0 { v.conns[i].owes |= OWE_RST }
+                    else { v.conns[i].expiry = now + TIMEOUT_NS }
+                }
+            }
+        },
+        CREDIT_REQUEST => { if open || state == .PeerInit { v.conns[i].owes |= OWE_CREDIT } },
+        _ => {},
+    }
+}
+
+/// Opens the host socket a guest connection request names.
+fn Vsock.connect(mut v: Vsock, p: Header) needs { fc.sys.Sys, std.Unsafe } {
+    let in_host_range = p.dst_port >= HOST_PORTS && p.dst_port < HOST_PORTS * 2
+    let fd: i32 = -1
+    if !in_host_range && v.conns.len() + v.pending.len() < MAX_CONNS {
+        fd = fc.sys.unix_connect("${v.path}_${p.dst_port}") ?? -1
+    }
+    if fd < 0 { v.resets.push((p.dst_port, p.src_port)); return }
+    v.conns.push(Conn {
+        fd, local_port: p.dst_port, peer_port: p.src_port, state: .PeerInit, owes: OWE_RESPONSE,
+        backlog: [], peer_alloc: p.buf_alloc, peer_fwd_cnt: p.fwd_cnt,
+    })
+}
+
+fn Vsock.drop_conn(mut v: Vsock, i: u64) needs { fc.sys.Sys } {
+    close(v.conns[i].fd)
+    let last = v.conns.len() - 1
+    if i != last { v.conns.swap(i, last) }
+    v.conns.truncate(last)
+}
+
+/// Fills receive buffers with whatever is owed to the guest.
+fn Vsock.deliver(mut v: Vsock, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } fails { fc.virtio.BrokenQueue } {
+    let q = v.t.queues[RX]
+    let served = false
+    let i: u64 = 0
+    while v.resets.len() > 0 || i < v.conns.len() {
+        if v.resets.len() == 0 && v.conns[i].owes == 0 { i += 1; continue }
+        let .Some(c) = q.pop(m)? else { break }
+        let .Some((h, data)) = split(fc.virtio.windows(m, c.segs)) else { fail fc.virtio.BrokenQueue {} }
+        for s in c.segs { if !s.write { fail fc.virtio.BrokenQueue {} } }
+        if v.resets.len() > 0 {
+            let (local, peer) = v.resets[v.resets.len() - 1]
+            v.resets.truncate(v.resets.len() - 1)
+            write_header(h, v.cid, Header { src_port: local, dst_port: peer, op: RST })
+            q.push_used(m, c.head, HEADER.to_u32())?
+            served = true
+            continue
+        }
+        let iov = v.iov
+        let .Some(p) = v.conns[i].next_packet(data, iov, now) else { q.unpop(); continue }
+        write_header(h, v.cid, p)
+        q.push_used(m, c.head, HEADER.to_u32() + p.len)?
+        served = true
+        // The connection swapped into this place is looked at next.
+        if p.op == RST { v.drop_conn(i) }
+    }
+    v.t.queues[RX] = q
+    served
+}
+
+/// The next packet this connection owes, its data already in `data`; none when it turns out to owe
+/// nothing.
+fn Conn.next_packet(mut c: Conn, data: Vec<fc.sys.Raw>, iov: fc.sys.Raw, now: u64) -> Option<Header> needs { fc.sys.Sys, std.Unsafe } {
+    if c.owes & OWE_RST != 0 { return .Some(c.header(RST)) }
+    if c.owes & OWE_RESPONSE != 0 {
+        c.owes &= 0xfd
+        c.state = .Established
+        return .Some(c.header(RESPONSE))
+    }
+    if c.owes & OWE_REQUEST != 0 {
+        c.owes &= 0xfe
+        c.expiry = now + TIMEOUT_NS
+        return .Some(c.header(REQUEST))
+    }
+    if c.owes & OWE_DATA != 0 {
+        c.owes &= 0xf7
+        if c.state != .Established && !(c.state == .PeerClosed && !c.recv_off) { return .Some(c.header(RST)) }
+        c.told_fwd_cnt = c.fwd_cnt
+        if c.credit() == 0 { return .Some(c.header(CREDIT_REQUEST)) }
+        let left = c.credit().to_u64()
+        let n: u64 = 0
+        for w in data {
+            let part = std.num.min(w.len, left)
+            if part == 0 || n >= 1024 { break }
+            iov.put64(n * 16, w.addr)
+            iov.put64(n * 16 + 8, part)
+            left -= part
+            n += 1
+        }
+        if n == 0 { return .None }
+        try {
+            let got = fc.sys.Sys.readv(c.fd, iov.addr, n.to_i32())?
+            if got == 0 {
+                c.state = .LocalClosed
+                c.expiry = now + TIMEOUT_NS
+                let h = c.header(SHUTDOWN)
+                h.flags = 3
+                return .Some(h)
+            }
+            // More may be waiting: stay in line until a read finds nothing.
+            c.owes |= OWE_DATA
+            let h = c.header(RW)
+            h.len = got.to_u32()
+            c.rx_cnt = c.rx_cnt.wrapping_add(h.len)
+            return .Some(h)
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR { return .Some(c.header(RST)) }
+            },
+        }
+    }
+    if c.owes & OWE_CREDIT != 0 {
+        c.owes &= 0xef
+        c.told_fwd_cnt = c.fwd_cnt
+        return .Some(c.header(CREDIT_UPDATE))
+    }
+    .None
+}
+
+/// Adds every host socket worth waiting for to `p`.
+pub fn Vsock.watch(mut v: Vsock, mut p: fc.sys.PollSet) needs { std.Unsafe } {
+    v.polled = .None
+    if !v.t.is_active() { return }
+    v.polled = .Some(p.add(v.listener, fc.sys.POLLIN))
+    for i in 0..v.pending.len() { v.pending[i].polled = .Some(p.add(v.pending[i].fd, fc.sys.POLLIN)) }
+    for i in 0..v.conns.len() {
+        let open = v.conns[i].state == .Established || (v.conns[i].state == .PeerClosed && !v.conns[i].recv_off)
+        let events: u16 = 0
+        if open && v.conns[i].owes & OWE_DATA == 0 && v.conns[i].credit() > 0 { events |= fc.sys.POLLIN }
+        if v.conns[i].backlog.len() > 0 { events |= fc.sys.POLLOUT }
+        v.conns[i].polled = if events != 0 { .Some(p.add(v.conns[i].fd, events)) } else { .None }
+    }
+}
+
+/// Whether a connection timeout is running, so the event loop must look again soon.
+pub fn Vsock.is_timing(v: Vsock) -> bool {
+    for c in v.conns { if c.expiry != 0 { return true } }
+    false
+}
+
+/// Handles what `poll` found; true when the guest needs an interrupt.
+pub fn Vsock.poll(mut v: Vsock, p: fc.sys.PollSet, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    if !v.t.is_active() { return false }
+    for i in 0..v.conns.len() {
+        if v.conns[i].expiry != 0 && now >= v.conns[i].expiry { v.conns[i].kill(); v.conns[i].expiry = 0; continue }
+        let .Some(at) = v.conns[i].polled else { continue }
+        v.conns[i].polled = .None
+        let got = p.ready(at)
+        if got & fc.sys.POLLOUT != 0 { let buf = v.iov; v.conns[i].flush(buf) }
+        // A hangup or an error shows up when the socket is read.
+        if got & (std.u16.MAX ^ fc.sys.POLLOUT) != 0 && v.conns[i].state != .Killed { v.conns[i].owes |= OWE_DATA }
+    }
+    let i: u64 = 0
+    while i < v.pending.len() {
+        let ready = if v.pending[i].polled is .Some(at) { p.ready(at) != 0 } else { false }
+        v.pending[i].polled = .None
+        if ready && v.greet(i) {
+            let last = v.pending.len() - 1
+            if i != last { v.pending.swap(i, last) }
+            v.pending.truncate(last)
+        } else { i += 1 }
+    }
+    if v.polled is .Some(at) {
+        if p.ready(at) != 0 {
+            let fd = fc.sys.Sys.accept4(v.listener, 0, 0, 0x80800) ?? -1
+            if fd >= 0 {
+                if v.conns.len() + v.pending.len() < MAX_CONNS { v.pending.push(Pending { fd, line: [] }) } else { close(fd) }
+            }
+        }
+    }
+    v.process(m, now)
+}
+
+/// Reads the `CONNECT <port>` line of a new host connection, one byte at a time so as to take
+/// nothing past it. Answers whether the connection is no longer pending.
+fn Vsock.greet(mut v: Vsock, i: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    while true {
+        try {
+            let n = fc.sys.Sys.read(v.pending[i].fd, v.iov.addr, 1)?
+            if n == 0 || v.pending[i].line.len() >= 32 { close(v.pending[i].fd); return true }
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { return false }
+                close(v.pending[i].fd)
+                return true
+            },
+        }
+        let b = v.iov.get8(0)
+        if b == '\n' { break }
+        v.pending[i].line.push(b)
+    }
+    let .Some(port) = connect_port(v.pending[i].line) else { close(v.pending[i].fd); return true }
+    let local = v.last_port
+    while true {
+        local = if local + 1 >= HOST_PORTS * 2 { HOST_PORTS } else { local + 1 }
+        let taken = false
+        for c in v.conns { if c.local_port == local { taken = true } }
+        if !taken { break }
+    }
+    v.last_port = local
+    v.conns.push(Conn { fd: v.pending[i].fd, local_port: local, peer_port: port, state: .LocalInit, owes: OWE_REQUEST, backlog: [] })
+    true
+}
+
+/// The port a `CONNECT <port>` line asks for.
+pub fn connect_port(line: [u8]) -> Option<u32> {
+    let text = std.bytes.to_str(line) ?? ""
+    let words = std.text.split_whitespace(text)
+    if words.len() < 2 || std.text.lower(words[0]) != "connect" { return .None }
+    let n = std.text.parse_u64(words[1]) ?? std.u64.MAX
+    if n > std.u32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
+}

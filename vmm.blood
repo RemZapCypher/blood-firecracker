@@ -1,11 +1,43 @@
-/// Builds the microVM and runs it: one task per vCPU, one for console input.
+/// Builds the microVM and runs its vCPUs, one task each; `fc.control` runs everything else.
 namespace fc.vmm
 
-/// Every device the vCPUs reach, behind one lock.
-struct Devices { uart: fc.serial.Uart, keyboard: fc.serial.Keyboard, blocks: Vec<fc.virtio.Block> }
+pub const VERSION: str = "1.17.0-dev"
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Block, Net, Balloon, Vsock, Entropy }
+
+/// Where a virtio-mmio slot's device lives: a kind, and an index into that kind's list.
+@derive(Copy)
+pub struct Slot { kind: Kind, index: u64 }
+
+/// Every device, behind one lock.
+pub struct Devices {
+    uart: fc.serial.Uart, keyboard: fc.serial.Keyboard,
+    slots: Vec<Slot>,
+    blocks: Vec<fc.block.Block>, nets: Vec<fc.net.Net>, balloons: Vec<fc.misc.Balloon>,
+    vsocks: Vec<fc.vsock.Vsock>, rngs: Vec<fc.misc.Rng>,
+    /// The guest accepted or reset a device, or queued work, that changes what the event loop
+    /// waits for.
+    wake: bool = false,
+}
 
 @derive(Copy)
-struct Vcpu { index: u32, fd: i32, run: fc.sys.Raw }
+pub struct Vcpu { index: u32, fd: i32, run: fc.sys.Raw, mask: fc.sys.Raw }
+
+/// How the event loop stops and restarts the vCPUs.
+pub struct Gate {
+    paused: std.sync.Atomic<bool>,
+    /// How many vCPUs are waiting at the gate.
+    parked: std.sync.Atomic<u64>,
+    /// Each vCPU's thread id, 0 until it runs.
+    tids: Vec<std.sync.Atomic<u32>>,
+}
+
+/// A built microVM. Only the devices and the gate change once it runs.
+pub struct Vm {
+    fd: i32, mem: fc.mem.GuestMemory, vcpus: Vec<Vcpu>, tty: fc.console.Saved, wake: i32,
+    gate: Gate, devices: std.sync.Mutex<Devices>,
+}
 
 fn setup_vm(kvm: i32) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let version = fc.sys.ioctl(kvm, fc.kvm.GET_API_VERSION, 0, "cannot read the KVM version")?
@@ -49,9 +81,38 @@ fn attach_memory(vm: i32, m: fc.mem.GuestMemory) needs { fc.kvm.Kvm } fails { fc
     }
 }
 
-/// Boots the microVM `c` describes. It ends the process when the guest resets or fails, so it
-/// only returns on a setup failure.
-pub fn run(c: fc.config.Config) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe, std.tasks.Tasks } fails { fc.sys.Error } {
+fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let d = Devices {
+        uart: fc.serial.Uart.new(), keyboard: fc.serial.Keyboard.new(),
+        slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [],
+    }
+    for x in c.drives {
+        d.slots.push(Slot { kind: .Block, index: d.blocks.len() })
+        d.blocks.push(fc.block.open(x.id, x.path, x.read_only, x.cache == "Writeback", x.rates.limiter())?)
+    }
+    for x in c.ifaces {
+        d.slots.push(Slot { kind: .Net, index: d.nets.len() })
+        let mac: Option<[u8; 6]> = if x.mac is .Some(m) { fc.config.parse_mac(m) } else { .None }
+        d.nets.push(fc.net.open(x.id, x.tap, mac, x.mtu, x.rx.limiter(), x.tx.limiter())?)
+    }
+    if c.balloon is .Some(b) {
+        d.slots.push(Slot { kind: .Balloon, index: 0 })
+        d.balloons.push(fc.misc.Balloon.new(b.amount_mib, b.deflate_on_oom, b.interval_s))
+    }
+    if c.vsock is .Some(v) {
+        d.slots.push(Slot { kind: .Vsock, index: 0 })
+        d.vsocks.push(fc.vsock.open(v.cid, v.path)?)
+    }
+    if c.entropy is .Some(r) {
+        d.slots.push(Slot { kind: .Entropy, index: 0 })
+        d.rngs.push(fc.misc.Rng.new(r.limiter()))
+    }
+    d
+}
+
+/// Builds the microVM `c` describes, ready to run.
+pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    if c.kernel == "" { fail fc.sys.Error { what: "Cannot start microvm without kernel configuration." } }
     let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
     let vm = setup_vm(kvm)?
     let m = fc.mem.GuestMemory.allocate(c.mem_mib << 20)?
@@ -60,15 +121,12 @@ pub fn run(c: fc.config.Config) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe, std.
     let kernel = fc.loader.load(m, c.kernel)?
     let initrd: Option<fc.layout.Range> = .None
     if c.initrd is .Some(path) { initrd = .Some(fc.loader.load_initrd(m, path)?) }
-
-    let blocks: Vec<fc.virtio.Block> = []
+    let devices = new_devices(c)?
     let slots: Vec<fc.tables.MmioSlot> = []
-    for d in c.drives {
+    for i in 0..devices.slots.len() {
         slots.push(fc.tables.MmioSlot {
-            addr: fc.layout.MMIO_DEVICES_START + blocks.len() * fc.layout.MMIO_LEN,
-            gsi: fc.layout.GSI_LEGACY_START + blocks.len().to_u32(),
+            addr: fc.layout.MMIO_DEVICES_START + i * fc.layout.MMIO_LEN, gsi: fc.layout.GSI_LEGACY_START + i.to_u32(),
         })
-        blocks.push(fc.virtio.Block.new(fc.virtio.open_disk(d.path, d.read_only, d.id)?))
     }
     fc.boot.write(m, kernel, fc.boot.memory_map(fc.layout.memory_regions(c.mem_mib << 20)), c.cmdline(), initrd)?
     try { fc.tables.write(m, c.vcpus.to_u8(), slots)? } catch {
@@ -78,64 +136,110 @@ pub fn run(c: fc.config.Config) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe, std.
     let host_cpuid = fc.cpuid.supported(kvm)?
     let run_size = fc.sys.ioctl(kvm, fc.kvm.GET_VCPU_MMAP_SIZE, 0, "cannot size kvm_run")?.to_u64()
     let vcpus: Vec<Vcpu> = []
+    let tids: Vec<std.sync.Atomic<u32>> = []
     for i in 0..c.vcpus {
         let fd = fc.sys.ioctl(vm, fc.kvm.CREATE_VCPU, i, "cannot create vCPU $i")?
         let addr = fc.sys.Sys.mmap(0, run_size, fc.sys.PROT_RW, fc.sys.MAP_SHARED, fd, 0)
         if addr == std.u64.MAX { fail fc.sys.Error { what: "cannot map kvm_run" } }
-        vcpus.push(Vcpu { index: i.to_u32(), fd, run: fc.sys.Raw { addr, len: run_size } })
+        vcpus.push(Vcpu { index: i.to_u32(), fd, run: fc.sys.Raw { addr, len: run_size }, mask: fc.sys.alloc(4096)? })
+        tids.push(std.sync.Atomic.new(0))
     }
     for v in vcpus {
         fc.cpu.configure(v.fd, kernel.entry, fc.cpuid.normalize(host_cpuid, v.index, c.vcpus.to_u32(), c.smt))?
     }
-
-    let tty = fc.console.raw_mode()?
-    let devices = std.sync.Mutex.new(Devices {
-        uart: fc.serial.Uart.new(), keyboard: fc.serial.Keyboard.new(), blocks,
-    })
-    run_from(0, vcpus, vm, m, devices, tty)
-    let _ = std.sync.Mutex.into_inner(move devices)
-}
-
-/// Runs vCPUs `i` and up, each on its own task, and the console on the caller's.
-fn run_from(i: u64, vcpus: Vec<Vcpu>, vm: i32, m: fc.mem.GuestMemory, devices: std.sync.Mutex<Devices>, tty: fc.console.Saved) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe, std.tasks.Tasks } {
-    if i == vcpus.len() { feed_console(vm, devices); return }
-    scope {
-        let t = fork { run_vcpu(vcpus[i], vm, m, devices, tty) }
-        run_from(i + 1, vcpus, vm, m, devices, tty)
-        t.join_ok()
+    Vm {
+        fd: vm, mem: m, vcpus, tty: fc.console.raw_mode()?, wake: fc.sys.new_event()?,
+        gate: Gate { paused: std.sync.Atomic.new(false), parked: std.sync.Atomic.new(0), tids },
+        devices: std.sync.Mutex.new(devices),
     }
 }
 
 /// Restores the terminal and ends the process, whatever the other tasks are doing.
-fn stop(tty: fc.console.Saved, code: i32, why: str) needs { fc.sys.Sys } {
-    tty.restore()
+pub fn Vm.stop(vm: Vm, code: i32, why: str) needs { fc.sys.Sys } {
+    vm.tty.restore()
     if why.len() > 0 { fc.console.log(why) }
     fc.sys.Sys.exit_now(code)
 }
 
-fn run_vcpu(v: Vcpu, vm: i32, m: fc.mem.GuestMemory, devices: std.sync.Mutex<Devices>, tty: fc.console.Saved) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+/// Takes a microVM apart. Only the type checker needs it: a running one ends with the process.
+pub fn Vm.finish(move vm: Vm) {
+    let Vm { devices, .. } = move vm
+    let _ = std.sync.Mutex.into_inner(move devices)
+}
+
+pub fn Vm.interrupt(vm: Vm, slot: u64) needs { fc.kvm.Kvm } { fc.kvm.pulse(vm.fd, fc.layout.GSI_LEGACY_START + slot.to_u32()) }
+
+/// The signal that takes a vCPU out of the guest. It stays blocked except inside `KVM_RUN`, so it
+/// needs no handler, and one sent just before `KVM_RUN` still interrupts it.
+const KICK: i32 = 40
+const KICK_BIT: u64 = 549755813888
+
+/// Stops every vCPU and waits until each has left the guest.
+pub fn Vm.pause(vm: Vm) needs { fc.sys.Sys } {
+    vm.gate.paused.store(true, .SeqCst)
+    while vm.gate.parked.load(.SeqCst) < vm.vcpus.len() {
+        for i in 0..vm.gate.tids.len() {
+            let tid = vm.gate.tids[i].load(.SeqCst)
+            if tid != 0 { let _ = fc.sys.Sys.tgkill(fc.sys.Sys.getpid(), tid.to_i32(), KICK) ?? -1 }
+        }
+        let _ = fc.sys.Sys.usleep(500)
+    }
+    // Keeps the guest's watchdogs quiet about the time it is about to lose.
+    for v in vm.vcpus { let _ = fc.sys.Sys.ioctl(v.fd, fc.kvm.KVMCLOCK_CTRL, 0) ?? -1 }
+}
+
+pub fn Vm.resume(vm: Vm) needs { fc.sys.Sys } {
+    vm.gate.paused.store(false, .SeqCst)
+    // A pause right after this must not count vCPUs that have yet to leave the gate.
+    while vm.gate.parked.load(.SeqCst) > 0 { let _ = fc.sys.Sys.usleep(100) }
+}
+
+fn Gate.wait(g: Gate) needs { fc.sys.Sys } {
+    if !g.paused.load(.SeqCst) { return }
+    let _ = g.parked.fetch_add(1, .SeqCst)
+    while g.paused.load(.SeqCst) { let _ = fc.sys.Sys.usleep(500) }
+    let _ = g.parked.fetch_sub(1, .SeqCst)
+}
+
+/// Runs one vCPU on the calling thread until the process ends.
+pub fn Vm.run_vcpu(vm: Vm, v: Vcpu) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    // Block the kick here, and let `KVM_RUN` unblock it: struct kvm_signal_mask at 16.
+    v.mask.put64(0, KICK_BIT)
+    let _ = fc.sys.Sys.pthread_sigmask(0, v.mask.addr, v.mask.addr + 128)
+    v.mask.put32(256, 8)
+    v.mask.put64(260, v.mask.get64(128) & (std.u64.MAX ^ KICK_BIT))
+    if (fc.sys.Sys.ioctl(v.fd, fc.kvm.SET_SIGNAL_MASK, v.mask.addr + 256) ?? -1) != 0 {
+        vm.stop(1, "vCPU ${v.index}: cannot set the signal mask")
+    }
+    vm.gate.tids[v.index.to_u64()].store(fc.sys.Sys.gettid().to_u32(), .SeqCst)
+    vm.gate.wait()
     while true {
         try { let _ = fc.sys.Sys.ioctl(v.fd, fc.kvm.RUN, 0)? } catch {
             std.os.Errno { code } => {
-                if code == std.os.EINTR || code == std.os.EAGAIN { continue }
-                stop(tty, 1, "vCPU ${v.index}: KVM_RUN failed: errno $code")
+                if code == std.os.EINTR || code == std.os.EAGAIN {
+                    // Take the pending kick off the queue: a zero timeout at 512.
+                    let _ = fc.sys.Sys.sigtimedwait(v.mask.addr, 0, v.mask.addr + 512) ?? -1
+                    vm.gate.wait()
+                    continue
+                }
+                vm.stop(1, "vCPU ${v.index}: KVM_RUN failed: errno $code")
             },
         }
         let reason = v.run.get32(8)
         match reason {
-            fc.kvm.EXIT_IO => port_io(v.run, vm, devices, tty),
-            fc.kvm.EXIT_MMIO => mmio(v.run, vm, m, devices),
+            fc.kvm.EXIT_IO => vm.port_io(v.run),
+            fc.kvm.EXIT_MMIO => vm.mmio(v.run),
             fc.kvm.EXIT_INTR => {},
-            fc.kvm.EXIT_HLT | fc.kvm.EXIT_SHUTDOWN => stop(tty, 0, "vCPU ${v.index}: guest shut down"),
-            fc.kvm.EXIT_SYSTEM_EVENT => stop(tty, 0, "guest system event ${v.run.get32(32)}"),
-            fc.kvm.EXIT_FAIL_ENTRY => stop(tty, 1, "vCPU ${v.index}: entry failed, hardware reason ${v.run.get64(32)}"),
-            fc.kvm.EXIT_INTERNAL_ERROR => stop(tty, 1, "vCPU ${v.index}: KVM internal error ${v.run.get32(32)}"),
-            _ => stop(tty, 1, "vCPU ${v.index}: unexpected exit $reason"),
+            fc.kvm.EXIT_HLT | fc.kvm.EXIT_SHUTDOWN => vm.stop(0, "vCPU ${v.index}: guest shut down"),
+            fc.kvm.EXIT_SYSTEM_EVENT => vm.stop(0, "guest system event ${v.run.get32(32)}"),
+            fc.kvm.EXIT_FAIL_ENTRY => vm.stop(1, "vCPU ${v.index}: entry failed, hardware reason ${v.run.get64(32)}"),
+            fc.kvm.EXIT_INTERNAL_ERROR => vm.stop(1, "vCPU ${v.index}: KVM internal error ${v.run.get32(32)}"),
+            _ => vm.stop(1, "vCPU ${v.index}: unexpected exit $reason"),
         }
     }
 }
 
-fn port_io(run: fc.sys.Raw, vm: i32, devices: std.sync.Mutex<Devices>, tty: fc.console.Saved) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+fn Vm.port_io(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
     let is_out = run.get8(32) == 1
     let size = run.get8(33).to_u64()
     let port = run.get16(34).to_u64()
@@ -144,71 +248,134 @@ fn port_io(run: fc.sys.Raw, vm: i32, devices: std.sync.Mutex<Devices>, tty: fc.c
         let pos = at + i * size
         if is_out {
             // Devices here are byte-wide; wider accesses go nowhere, as in Firecracker.
-            if size == 1 { port_write(port, run.get8(pos), vm, devices, tty) }
+            if size == 1 { vm.port_write(port, run.get8(pos)) }
         } else {
             for j in 0..size { run.put8(pos + j, 0xff) }
-            if size == 1 && port_is_ours(port) { run.put8(pos, port_read(port, vm, devices)) }
+            if size == 1 && port_is_ours(port) { run.put8(pos, vm.port_read(port)) }
         }
     }
 }
 
 fn port_is_ours(port: u64) -> bool { (port >= 0x3f8 && port < 0x400) || port == 0x60 || port == 0x64 }
 
-fn port_read(port: u64, vm: i32, devices: std.sync.Mutex<Devices>) -> u8 needs { fc.kvm.Kvm } {
-    if port >= 0x3f8 { return devices.with { mut d => d.uart.read(port - 0x3f8) } }
-    let (value, effect) = devices.with { mut d => d.keyboard.read(port - 0x60) }
-    if effect == .Interrupt { fc.kvm.pulse(vm, fc.layout.GSI_KBD) }
+fn Vm.port_read(vm: Vm, port: u64) -> u8 needs { fc.kvm.Kvm } {
+    if port >= 0x3f8 { return vm.devices.with { mut d => d.uart.read(port - 0x3f8) } }
+    let (value, effect) = vm.devices.with { mut d => d.keyboard.read(port - 0x60) }
+    if effect == .Interrupt { fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD) }
     value
 }
 
-fn port_write(port: u64, v: u8, vm: i32, devices: std.sync.Mutex<Devices>, tty: fc.console.Saved) needs { fc.sys.Sys, fc.kvm.Kvm } {
+fn Vm.port_write(vm: Vm, port: u64, v: u8) needs { fc.sys.Sys, fc.kvm.Kvm } {
     if port >= 0x3f8 && port < 0x400 {
-        let e = devices.with { mut d => d.uart.write(port - 0x3f8, v) }
+        let e = vm.devices.with { mut d => d.uart.write(port - 0x3f8, v) }
         if e.out is .Some(b) { fc.console.put(b) }
-        if e.irq { fc.kvm.pulse(vm, fc.layout.GSI_COM1) }
+        if e.irq { fc.kvm.pulse(vm.fd, fc.layout.GSI_COM1) }
     } else if port == 0x60 || port == 0x64 {
-        let effect = devices.with { mut d => d.keyboard.write(port - 0x60, v) }
+        let effect = vm.devices.with { mut d => d.keyboard.write(port - 0x60, v) }
         match effect {
-            .Reset => stop(tty, 0, ""),
-            .Interrupt => fc.kvm.pulse(vm, fc.layout.GSI_KBD),
+            .Reset => vm.stop(0, ""),
+            .Interrupt => fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD),
             .Nothing => {},
         }
     }
 }
 
-fn mmio(run: fc.sys.Raw, vm: i32, m: fc.mem.GuestMemory, devices: std.sync.Mutex<Devices>) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+fn Vm.mmio(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
     let addr = run.get64(32)
     let size = std.num.min(run.get32(48).to_u64(), 8)
     let is_write = run.get8(52) != 0
+    let v = run.get64(40)
     if !is_write { run.put64(40, 0) }
     if addr < fc.layout.MMIO_DEVICES_START { return }
     let slot = (addr - fc.layout.MMIO_DEVICES_START) / fc.layout.MMIO_LEN
     let offset = addr % fc.layout.MMIO_LEN
-    if is_write {
-        if size != 4 { return }
-        let v = run.get32(40)
-        let irq = devices.with { mut d => if slot < d.blocks.len() { d.blocks[slot].write(m, offset, v) } else { false } }
-        if irq { fc.kvm.pulse(vm, fc.layout.GSI_LEGACY_START + slot.to_u32()) }
-    } else {
-        run.put64(40, devices.with { mut d => if slot < d.blocks.len() { d.blocks[slot].read(offset, size) } else { 0 } })
+    if !is_write {
+        run.put64(40, vm.devices.with { mut d => if slot < d.slots.len() { d.read(d.slots[slot], offset, size) } else { 0 } })
+        return
+    }
+    let m = vm.mem
+    let (irq, wake) = vm.devices.with { mut d =>
+        if slot < d.slots.len() {
+            let s = d.slots[slot]
+            let irq = d.write(s, m, offset, size, v)
+            let wake = d.wake
+            d.wake = false
+            (irq, wake)
+        } else { (false, false) }
+    }
+    if irq { vm.interrupt(slot) }
+    if wake { fc.sys.signal_event(vm.wake) }
+}
+
+fn Devices.read(d: Devices, s: Slot, offset: u64, size: u64) -> u64 {
+    match s.kind {
+        .Block => d.blocks[s.index].t.read(offset, size),
+        .Net => d.nets[s.index].t.read(offset, size),
+        .Balloon => d.balloons[s.index].t.read(offset, size),
+        .Vsock => d.vsocks[s.index].t.read(offset, size),
+        .Entropy => d.rngs[s.index].t.read(offset, size),
     }
 }
 
-/// Passes standard input to the serial port until it closes.
-fn feed_console(vm: i32, devices: std.sync.Mutex<Devices>) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
-    let buf = fc.sys.alloc(4096) ?? fc.sys.Raw { addr: 0, len: 0 }
-    if buf.len == 0 { return }
-    while true {
-        let room = devices.with { mut d => d.uart.room() }
-        let ready = fc.sys.PollFd { fd: 0, events: fc.sys.POLLIN }
-        // With a full FIFO, only wait: input stays in the host's buffer.
-        let n = fc.sys.Sys.poll(mut ready, if room > 0 { 1 } else { 0 }, if room > 0 { 1000 } else { 10 }) ?? 0
-        if n <= 0 { continue }
-        let got = fc.sys.Sys.read(0, buf.addr, room) ?? 0
-        if got <= 0 { return }
-        let data: Vec<u8> = []
-        for i in 0..got.to_u64() { data.push(buf.get8(i)) }
-        let irq = devices.with { mut d => d.uart.receive(data) }
-        if irq { fc.kvm.pulse(vm, fc.layout.GSI_COM1) }
+/// Handles a register write; answers whether to interrupt the guest.
+fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, size: u64, v: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let i = s.index
+    let event = match s.kind {
+        .Block => d.blocks[i].t.write(m, offset, size, v),
+        .Net => d.nets[i].t.write(m, offset, size, v),
+        .Balloon => d.balloons[i].t.write(m, offset, size, v),
+        .Vsock => d.vsocks[i].t.write(m, offset, size, v),
+        .Entropy => d.rngs[i].t.write(m, offset, size, v),
+    }
+    match event {
+        .Nothing | .ConfigWritten => false,
+        .Interrupt => true,
+        .Reset => {
+            d.wake = true
+            if s.kind == .Vsock { d.vsocks[i].reset() }
+            if s.kind == .Balloon { d.balloons[i].reset() }
+            if s.kind == .Net { d.nets[i].starved = false }
+            false
+        },
+        .Activate => {
+            d.wake = true
+            if s.kind == .Net { d.nets[i].activate() }
+            // A driver may queue work before it goes live, as Linux's balloon does with its first
+            // statistics buffer; that notification was ignored, so look at every queue now.
+            let irq = false
+            let queues: u64 = match s.kind { .Block | .Entropy => 1, .Net => 2, .Balloon | .Vsock => 3 }
+            for q in 0..queues { if d.notify(s, m, q, std.perf.now_ns()) { irq = true } }
+            irq
+        },
+        .Notify(q) => d.notify(s, m, q.to_u64(), std.perf.now_ns()),
+    }
+}
+
+/// Serves queue `q` of a device; answers whether to interrupt the guest.
+pub fn Devices.notify(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, q: u64, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let i = s.index
+    match s.kind {
+        .Block => {
+            let irq = d.blocks[i].process(m, now)
+            if d.blocks[i].limiter.blocked { d.wake = true }
+            irq
+        },
+        .Net => {
+            if q == 0 {
+                // New receive buffers: the event loop goes back to the TAP.
+                if d.nets[i].starved { d.nets[i].starved = false; d.wake = true }
+                return false
+            }
+            let irq = d.nets[i].transmit(m, now)
+            if d.nets[i].tx_limiter.blocked { d.wake = true }
+            irq
+        },
+        .Balloon => { let irq = d.balloons[i].process(m, q); if q == 2 { d.wake = true }; irq },
+        .Vsock => { d.wake = true; d.vsocks[i].process(m, now) },
+        .Entropy => {
+            let irq = d.rngs[i].process(m, now)
+            if d.rngs[i].limiter.blocked { d.wake = true }
+            irq
+        },
     }
 }

@@ -90,7 +90,7 @@ const JSON: str = r#"{"boot-source":{"kernel_image_path":"k","boot_args":"a=b","
 "machine-config":{"vcpu_count":2,"mem_size_mib":256}}"#
 
 test "configuration puts the root drive first" {
-    let c = fc.config.parse(JSON)?
+    let c = fc.config.parse(JSON, "t")?
     assert c.vcpus == 2
     assert c.drives[0].id == "r"
     assert c.drives[1].id == "data"
@@ -98,7 +98,88 @@ test "configuration puts the root drive first" {
 }
 
 test "configuration refuses what it cannot honour" {
-    let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"vsock\":{\"guest_cid\":3}"))
+    let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"pmem\":[{\"id\":3}]"), "t")
     let .Err(e) = r else { fail std.NotFound {} }
-    assert e.what.contains("vsock")
+    assert e.what.contains("pmem")
+}
+
+fn send(mut c: fc.config.Config, method: str, path: str, body: str) -> str {
+    let r = fc.control.before_boot(mut c, fc.http.Request { method: method.clone(), path: path.clone(), body: body.clone() })
+    "${r.status} ${r.body}"
+}
+
+test "the API configures a microVM before boot" {
+    let c = fc.config.new("vm1")
+    assert send(mut c, "GET", "/", "") == r#"200 {"id":"vm1","state":"Not started","vmm_version":"1.17.0-dev","app_name":"Firecracker"}"#
+    assert send(mut c, "PUT", "/boot-source", r#"{"kernel_image_path":"k"}"#) == "204 "
+    assert send(mut c, "PATCH", "/machine-config", r#"{"vcpu_count":2}"#) == "204 "
+    assert c.vcpus == 2 && c.mem_mib == 128
+    assert send(mut c, "PATCH", "/machine-config", "{}").starts_with("400")
+    assert send(mut c, "PUT", "/machine-config", r#"{"vcpu_count":3,"mem_size_mib":128,"smt":true}"#).starts_with("400")
+    assert send(mut c, "PUT", "/machine-config", r#"{"vcpu_count":2,"mem_size_mib":128,"cpus":1}"#).contains("`cpus`")
+    let drive = r#"{"drive_id":"a","path_on_host":"p","is_root_device":true}"#
+    assert send(mut c, "PUT", "/drives/b", drive).contains("does not match")
+    assert send(mut c, "PUT", "/drives/a", drive) == "204 "
+    assert send(mut c, "PUT", "/drives/a", drive) == "204 "
+    assert c.drives.len() == 1
+    assert send(mut c, "PUT", "/drives/b", drive.replace("\"a\"", "\"b\"")).contains("root block device already")
+    assert send(mut c, "PATCH", "/vm", r#"{"state":"Paused"}"#).contains("before starting")
+    assert send(mut c, "GET", "/nothing", "").contains("Invalid request method and/or path: GET /nothing.")
+    assert send(mut c, "PUT", "/balloon", r#"{"amount_mib":129,"deflate_on_oom":true}"#).starts_with("400")
+}
+
+test "a saved configuration reads back the same" {
+    let c = fc.config.parse(JSON, "t")?
+    assert send(mut c, "PUT", "/network-interfaces/e", r#"{"iface_id":"e","host_dev_name":"tap0","guest_mac":"06:00:AC:10:00:02","tx_rate_limiter":{"ops":{"size":5,"refill_time":100}}}"#) == "204 "
+    assert send(mut c, "PUT", "/vsock", r#"{"guest_cid":3,"uds_path":"v\"s"}"#) == "204 "
+    assert fc.config.parse(c.json(), "t")?.json() == c.json()
+}
+
+test "mac addresses" {
+    let .Some(m) = fc.config.parse_mac("06:00:AC:10:00:02") else { fail std.NotFound {} }
+    assert m[0] == 6 && m[2] == 0xac && m[5] == 2
+    assert fc.config.parse_mac("06:00:AC:10:00-02") is .None
+}
+
+test "http requests are framed by their length" {
+    let text = "PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhiGET"
+    let .Ready(r, used) = fc.http.parse(std.bytes.of_str(text)) else { fail std.NotFound {} }
+    assert r.method == "PUT" && r.path == "/a" && r.body == "hi"
+    assert used == text.len() - 3
+    assert fc.http.parse(std.bytes.of_str("PUT /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nh")) is .Incomplete
+    assert fc.http.parse(std.bytes.of_str("PUT /a HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")) is .Expects
+    assert fc.http.parse(std.bytes.of_str("GET /\r\n\r\n")) is .Bad(_)
+    assert fc.http.parse(std.bytes.of_str("PUT / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n")) is .Bad(_)
+}
+
+test "a rate limiter spends its burst, then refills with time" {
+    let ms: u64 = 1000000
+    let l = fc.limiter.Limiter { bandwidth: fc.limiter.Bucket.new(1000, 500, 100) }
+    assert l.consume(500, ms)
+    assert l.consume(1000, ms)
+    assert !l.consume(100, ms)
+    assert l.blocked
+    assert l.consume(100, 11 * ms)
+    assert !l.consume(1, 11 * ms)
+    // Larger than the bucket: passes once the bucket is full.
+    assert l.consume(5000, 200 * ms)
+    assert !l.consume(1, 200 * ms)
+}
+
+test "vsock connect lines" {
+    assert fc.vsock.connect_port(std.bytes.of_str("CONNECT 52\r")) == .Some(52)
+    assert fc.vsock.connect_port(std.bytes.of_str("connect 4294967296")) == .None
+    assert fc.vsock.connect_port(std.bytes.of_str("GET 52")) == .None
+}
+
+test "virtio status follows the one allowed path" {
+    let m = fc.mem.GuestMemory { regions: [] }
+    let t = fc.virtio.Transport.new(4, 0, [], 1)
+    assert t.write(m, 0x70, 4, 4) == .Nothing
+    assert t.read(0x70, 4) == 0
+    for s in [1u64, 3, 11] { let _ = t.write(m, 0x70, 4, s); assert t.read(0x70, 4) == s }
+    // The queue was never set up, so the driver may not go live.
+    assert t.write(m, 0x70, 4, 15) == .Interrupt
+    assert !t.is_active()
+    assert t.write(m, 0x70, 4, 0) == .Reset
 }

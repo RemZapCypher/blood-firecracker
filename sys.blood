@@ -10,14 +10,12 @@ pub const MAP_SHARED: i32 = 1
 /// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE`, what guest RAM and scratch buffers use.
 pub const MAP_ANON: i32 = 16418
 pub const SEEK_END: i32 = 2
-pub const POLLIN: i16 = 1
+pub const POLLIN: u16 = 1
+pub const POLLOUT: u16 = 4
 
 /// A failed step: what was being done, and why it failed.
 @derive(Show)
 pub struct Error { what: str }
-
-@repr(C) @derive(Copy)
-pub struct PollFd { fd: i32, events: i16, revents: i16 = 0 }
 
 /// libc, with every pointer passed as an address taken from a checked `Raw`.
 pub shareable extern service Sys {
@@ -29,7 +27,25 @@ pub shareable extern service Sys {
     fn pwrite(fd: i32, buf: u64, n: u64, off: i64) -> i64 fails { std.os.Errno } = "pwrite"
     fn read(fd: i32, buf: u64, n: u64) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
-    fn poll(mut fds: PollFd, n: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn poll(fds: u64, n: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn readv(fd: i32, iov: u64, n: i32) -> i64 fails { std.os.Errno } = "readv"
+    fn writev(fd: i32, iov: u64, n: i32) -> i64 fails { std.os.Errno } = "writev"
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn getrandom(buf: u64, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "getrandom"
+    fn madvise(addr: u64, n: u64, advice: i32) -> i32 fails { std.os.Errno } = "madvise"
+    fn eventfd(initial: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, addr: u64, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn connect(fd: i32, addr: u64, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn send(fd: i32, buf: u64, n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn gettid() -> i32 = "gettid"
+    fn getpid() -> i32 = "getpid"
+    fn tgkill(pid: i32, tid: i32, signal: i32) -> i32 fails { std.os.Errno } = "tgkill"
+    fn pthread_sigmask(how: i32, set: u64, old: u64) -> i32 = "pthread_sigmask"
+    fn sigtimedwait(set: u64, info: u64, timeout: u64) -> i32 fails { std.os.Errno } = "sigtimedwait"
     fn lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
     fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync"
     fn tcgetattr(fd: i32, termios: u64) -> i32 fails { std.os.Errno } = "tcgetattr"
@@ -160,4 +176,83 @@ pub fn write_exact(fd: i32, src: Raw, off: u64) -> bool needs { Sys } {
         }
     }
     true
+}
+
+/// Copies as much of `src` as `dst` holds; answers how much that was.
+pub fn copy(dst: Raw, src: Raw) -> u64 needs { Sys } {
+    let n = std.num.min(dst.len, src.len)
+    if n > 0 { let _ = Sys.memcpy(dst.addr, src.addr, n) }
+    n
+}
+
+/// The bytes in the window, copied out.
+pub fn Raw.to_vec(r: Raw) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity(r.len)
+    for i in 0..r.len { out.push(r.get8(i)) }
+    out
+}
+
+/// The descriptors one `poll` waits on.
+pub struct PollSet { raw: Raw, n: u64 = 0 }
+
+pub fn PollSet.new() -> PollSet needs { Sys } fails { Error } { PollSet { raw: alloc(8192)? } }
+
+pub fn PollSet.clear(mut p: PollSet) { p.n = 0 }
+
+/// Watches `fd`; answers the index to ask `ready` about.
+pub fn PollSet.add(mut p: PollSet, fd: i32, events: u16) -> u64 needs { std.Unsafe } {
+    p.raw.put32(p.n * 8, fd.to_u32())
+    p.raw.put16(p.n * 8 + 4, events)
+    p.raw.put16(p.n * 8 + 6, 0)
+    p.n += 1
+    p.n - 1
+}
+
+pub fn PollSet.wait(p: PollSet, timeout_ms: i32) needs { Sys, std.Unsafe } {
+    if (Sys.poll(p.raw.addr, p.n, timeout_ms) ?? -1) < 0 {
+        for i in 0..p.n { p.raw.put16(i * 8 + 6, 0) }
+    }
+}
+
+/// What happened on descriptor `i`, errors and hangups included; 0 when nothing did.
+pub fn PollSet.ready(p: PollSet, i: u64) -> u16 needs { std.Unsafe } { p.raw.get16(i * 8 + 6) }
+
+/// An eventfd another thread writes to wake a `poll`.
+pub fn new_event() -> i32 needs { Sys } fails { Error } {
+    try { Sys.eventfd(0, 0x80800)? } catch { std.os.Errno { .. } => fail Error { what: "cannot create an eventfd" } }
+}
+
+pub fn signal_event(fd: i32) needs { Sys } { let _ = Sys.write(fd, [1, 0, 0, 0, 0, 0, 0, 0]) ?? -1 }
+
+/// Fills a `sockaddr_un` for `path`.
+fn unix_address(path: str) -> Raw needs { Sys, std.Unsafe } fails { Error } {
+    if path.len() == 0 || path.len() > 107 { fail Error { what: "socket path $path must be 1 to 107 bytes" } }
+    let a = alloc(4096)?
+    a.put16(0, 1)
+    a.put_bytes(2, std.bytes.of_str(path))
+    a
+}
+
+/// A non-blocking listener on a new Unix socket at `path`.
+pub fn unix_listen(path: str) -> i32 needs { Sys, std.Unsafe } fails { Error } {
+    let a = unix_address(path)?
+    try {
+        let fd = Sys.socket(1, 0x80801, 0)?
+        let _ = Sys.bind(fd, a.addr, 110)?
+        let _ = Sys.listen(fd, 128)?
+        fd
+    } catch {
+        std.os.Errno { code } => fail Error { what: "cannot listen on $path: ${std.os.Errno { code }.message()}" },
+    }
+}
+
+pub fn unix_connect(path: str) -> i32 needs { Sys, std.Unsafe } fails { Error } {
+    let a = unix_address(path)?
+    let fd = Sys.socket(1, 0x80801, 0) ?? -1
+    if fd < 0 { fail Error { what: "cannot create a socket" } }
+    if (Sys.connect(fd, a.addr, 110) ?? -1) != 0 {
+        let _ = Sys.close(fd) ?? -1
+        fail Error { what: "cannot connect to $path" }
+    }
+    fd
 }

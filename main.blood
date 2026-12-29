@@ -1,27 +1,39 @@
-/// A microVM monitor: Firecracker's boot path, rewritten in Blood.
+/// A microVM monitor: Firecracker, rewritten in Blood.
 namespace fc
 
-const USAGE: str = "usage: firecracker --no-api --config-file FILE\n"
+const USAGE: str = "usage: firecracker [--id ID] [--api-sock PATH | --no-api] [--config-file FILE] [--version]\n"
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    let path = ""
+    let sock = "/run/firecracker.socket"
+    let file = ""
+    let id = "anonymous-instance"
     let no_api = false
     let i: u64 = 0
     while i < args.len() {
+        let has_value = i + 1 < args.len()
         if args[i] == "--no-api" { no_api = true }
-        else if args[i] == "--config-file" && i + 1 < args.len() { i += 1; path = args[i].clone() }
+        else if args[i] == "--version" { std.sys.Stdio.write_out("Firecracker v${fc.vmm.VERSION}\n") ?? (); return 0 }
+        else if args[i] == "--help" || args[i] == "-h" { std.sys.Stdio.write_out(USAGE) ?? (); return 0 }
+        else if args[i] == "--config-file" && has_value { i += 1; file = args[i].clone() }
+        else if args[i] == "--api-sock" && has_value { i += 1; sock = args[i].clone() }
+        else if args[i] == "--id" && has_value { i += 1; id = args[i].clone() }
         else { std.sys.Stdio.eprintln("firecracker: unknown argument ${args[i]}\n$USAGE"); return 2 }
         i += 1
     }
-    if path == "" || !no_api { std.sys.Stdio.eprintln(USAGE); return 2 }
+    if no_api && file == "" { std.sys.Stdio.eprintln("firecracker: --no-api requires --config-file\n$USAGE"); return 2 }
     try {
-        let c = fc.config.parse(std.sys.Fs.read_text(path)?)?
-        provide { std.Unsafe } { provide { fc.sys.Sys, fc.kvm.Kvm, std.tasks.PoolTasks } { fc.vmm.run(c)? } }
+        let c = if file == "" { fc.config.new(id) } else { fc.config.parse(std.sys.Fs.read_text(file)?, id)? }
+        provide { std.Unsafe } { provide { fc.sys.Sys, fc.kvm.Kvm, std.tasks.PoolTasks } {
+            let api = fc.http.open(if no_api { .None } else { .Some(sock) })?
+            let vm = if file == "" { fc.control.configure(mut c, mut api)? } else { fc.vmm.build(c)? }
+            fc.control.run(0, vm, mut c, mut api)
+            vm.finish()
+        } }
         0
     } catch {
         fc.sys.Error { what } => { std.sys.Stdio.eprintln("firecracker: $what"); 1 },
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("firecracker: cannot read $path"); 1 },
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("firecracker: $path is not UTF-8"); 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("firecracker: cannot read $file"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("firecracker: $file is not UTF-8"); 1 },
     }
 }

@@ -11,15 +11,19 @@ untrusted code: it has no jailer and no seccomp filter yet.
 - x86_64 guests on Linux/KVM, 1 to 32 vCPUs
 - ELF `vmlinux` (PVH and 64-bit entry) and `bzImage` kernels, with or without an initrd
 - ACPI and MP tables, CPUID normalization for Intel hosts
-- Serial console, i8042 reset
-- virtio-mmio block devices, read-write and read-only
-- `--no-api --config-file` with Firecracker's JSON format; sections that are not supported are refused
+- Serial console, i8042 reset and Ctrl+Alt+Del
+- virtio-mmio block, network (TAP, with offloads), vsock, balloon with statistics, and entropy
+- Rate limiters on block, network and entropy
+- The API over a Unix socket: configuration, `InstanceStart`, pause and resume, `SendCtrlAltDel`, and
+  updates to drives, network interfaces and the balloon
+- `--config-file`, with or without `--no-api`. Fields that are not supported are refused, not ignored
 
 ## Not ported yet
 
-The API server, networking, vsock, balloon, entropy, pmem, memory hotplug, PCI, MMDS, rate limiters,
-CPU templates, metrics, snapshots, the jailer, seccomp filters and aarch64. On AMD hosts only the common
-part of CPUID normalization applies. Block I/O runs on the vCPU thread instead of a device thread.
+pmem, memory hotplug, PCI and device hotplug, MMDS, CPU templates, logger and metrics, snapshots, the
+jailer, seccomp filters, gdb, vhost-user and io_uring block engines, and aarch64. Free page hinting and
+reporting are missing from the balloon. On AMD hosts only the common part of CPUID normalization
+applies. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
 
 ## Build and run
 
@@ -28,6 +32,7 @@ Needs Blood 0.0.26, Clang 16 or newer, and access to `/dev/kvm`.
 ```sh
 blood build -o build/firecracker
 ./build/firecracker --no-api --config-file vm.json
+./build/firecracker --api-sock /tmp/fc.sock
 ```
 
 ```json
@@ -40,8 +45,8 @@ blood build -o build/firecracker
 
 ## Test
 
-`blood test` runs the unit tests. `tests/boot.sh` boots real guests; it reads kernels and a root filesystem
-from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see its getting-started guide).
+`blood test` runs the unit tests. `tests/boot.sh` boots real guests, and `tests/api.sh` drives one through
+the API with every device attached, in its own network namespace. Both read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see its getting-started guide).
 
 ## License
 

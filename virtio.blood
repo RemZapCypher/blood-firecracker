@@ -1,9 +1,8 @@
-/// Virtio over MMIO with a block device behind it, from `devices/virtio/{transport/mmio,queue,
-/// block/virtio}`. Requests run synchronously on the vCPU that rang the doorbell.
+/// Split virtqueues and the virtio-mmio register block, from `devices/virtio/{queue,transport/mmio}`.
+/// Every device owns a `Transport`; the devices themselves are in their own files.
 namespace fc.virtio
 
-const QUEUE_MAX: u32 = 256
-const SECTOR: u64 = 512
+pub const QUEUE_MAX: u32 = 256
 const NEXT: u16 = 1
 const WRITE: u16 = 2
 const INDIRECT: u16 = 4
@@ -15,6 +14,8 @@ const FEATURES_OK: u32 = 8
 const NEEDS_RESET: u32 = 64
 const FAILED: u32 = 128
 
+pub const F_VERSION_1: u64 = 4294967296
+
 @derive(Copy)
 pub struct Queue {
     size: u32 = 0, ready: bool = false,
@@ -22,115 +23,16 @@ pub struct Queue {
     next_avail: u16 = 0, next_used: u16 = 0,
 }
 
-pub struct Disk { fd: i32, sectors: u64, read_only: bool, id: str }
+/// One buffer of a request. The device writes to `write` segments and reads the others.
+@derive(Copy)
+pub struct Seg { addr: u64, len: u32, write: bool }
 
-pub struct Block {
-    disk: Disk,
-    status: u32 = 0, irq_status: u32 = 0,
-    features_select: u32 = 0, driver_select: u32 = 0, queue_select: u32 = 0,
-    acked: u64 = 0,
-    queue: Queue = Queue {},
-}
+/// A request: its descriptor chain, flattened. A malformed chain has no segments.
+pub struct Chain { head: u16, segs: Vec<Seg> }
 
-pub fn Block.new(move disk: Disk) -> Block { Block { disk } }
-
-/// VERSION_1, FLUSH, and RO for a read-only drive.
-pub fn Block.features(b: Block) -> u64 { (1 << 32) | (1 << 9) | (if b.disk.read_only { 32 } else { 0 }) }
-
-fn Block.in_state(b: Block, set: u32, clear: u32) -> bool { b.status & (set | clear) == set }
-
-pub fn Block.read(b: Block, offset: u64, size: u64) -> u64 {
-    if offset >= 0x100 {
-        // The config space holds the capacity in sectors, then fields this device leaves zero.
-        let at = offset - 0x100
-        if at + size > 8 { return 0 }
-        let v = b.disk.sectors >> (at * 8)
-        return if size == 8 { v } else { v & ((1 << (size * 8)) - 1) }
-    }
-    if size != 4 { return 0 }
-    let first = b.queue_select == 0
-    match offset {
-        0x00 => 0x74726976,
-        0x04 => 2,
-        0x08 => 2,
-        0x10 => if b.features_select < 2 { (b.features() >> (b.features_select.to_u64() * 32)) & 0xffffffff } else { 0 },
-        0x34 => if first { QUEUE_MAX.to_u64() } else { 0 },
-        0x44 => if first && b.queue.ready { 1 } else { 0 },
-        0x60 => b.irq_status.to_u64(),
-        0x70 => b.status.to_u64(),
-        _ => 0,
-    }
-}
-
-fn lo(old: u64, v: u32) -> u64 { (old & 0xffffffff00000000) | v.to_u64() }
-fn hi(old: u64, v: u32) -> u64 { (old & 0xffffffff) | (v.to_u64() << 32) }
-
-/// Handles a register write; answers whether to interrupt the guest.
-pub fn Block.write(mut b: Block, m: fc.mem.GuestMemory, offset: u64, v: u32) -> bool needs { fc.sys.Sys, std.Unsafe } {
-    match offset {
-        0x14 => b.features_select = v,
-        0x24 => b.driver_select = v,
-        0x20 => {
-            if b.in_state(DRIVER, FEATURES_OK | FAILED | NEEDS_RESET) && b.driver_select < 2 {
-                let shift = b.driver_select.to_u64() * 32
-                let page = (v.to_u64() << shift) & b.features()
-                b.acked = (b.acked & (0xffffffff00000000 >> shift)) | page
-            }
-        },
-        0x30 => b.queue_select = v,
-        0x50 => { if v == 0 && b.in_state(DRIVER_OK, FAILED | NEEDS_RESET) { return b.process(m) } },
-        0x64 => { if b.in_state(DRIVER_OK, 0) { b.irq_status &= std.u32.MAX ^ v } },
-        0x70 => return b.set_status(m, v),
-        _ => b.configure_queue(offset, v),
-    }
-    false
-}
-
-fn Block.configure_queue(mut b: Block, offset: u64, v: u32) {
-    if b.queue_select != 0 || !b.in_state(FEATURES_OK, DRIVER_OK | FAILED) { return }
-    match offset {
-        0x38 => b.queue.size = v & 0xffff,
-        0x44 => b.queue.ready = v == 1,
-        0x80 => b.queue.desc = lo(b.queue.desc, v),
-        0x84 => b.queue.desc = hi(b.queue.desc, v),
-        0x90 => b.queue.avail = lo(b.queue.avail, v),
-        0x94 => b.queue.avail = hi(b.queue.avail, v),
-        0xa0 => b.queue.used = lo(b.queue.used, v),
-        0xa4 => b.queue.used = hi(b.queue.used, v),
-        _ => {},
-    }
-}
-
-/// Moves the device status along the one path the specification allows.
-fn Block.set_status(mut b: Block, m: fc.mem.GuestMemory, v: u32) -> bool needs { fc.sys.Sys, std.Unsafe } {
-    if v & FAILED != 0 { b.status |= FAILED; return false }
-    if v == 0 {
-        b.status = 0
-        b.irq_status = 0
-        b.features_select = 0
-        b.driver_select = 0
-        b.queue_select = 0
-        b.acked = 0
-        b.queue = Queue {}
-        return false
-    }
-    let next = match b.status {
-        0 => ACKNOWLEDGE,
-        1 => ACKNOWLEDGE | DRIVER,
-        3 => ACKNOWLEDGE | DRIVER | FEATURES_OK,
-        11 => ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK,
-        _ => return false,
-    }
-    if v != next { return false }
-    b.status = v
-    if v & DRIVER_OK == 0 { return false }
-    if !b.queue.is_valid(m) {
-        b.status |= NEEDS_RESET
-        b.irq_status |= 2
-        return true
-    }
-    b.process(m)
-}
+/// The guest broke the queue protocol in a way only a device reset repairs.
+@derive(Copy, Show)
+pub struct BrokenQueue {}
 
 /// Whether the driver's rings are aligned, sized and wholly inside guest memory.
 pub fn Queue.is_valid(q: Queue, m: fc.mem.GuestMemory) -> bool {
@@ -145,111 +47,204 @@ pub fn Queue.is_valid(q: Queue, m: fc.mem.GuestMemory) -> bool {
     } catch { fc.mem.BadAddress { .. } => false }
 }
 
-@derive(Copy)
-struct Desc { addr: u64, len: u32, flags: u16, next: u16 }
-
-/// The descriptor at `i`; an index or flag the device cannot follow is a bad address.
-fn Queue.desc_at(q: Queue, m: fc.mem.GuestMemory, i: u16) -> Desc needs { std.Unsafe } fails { fc.mem.BadAddress } {
-    if i.to_u32() >= q.size { fail fc.mem.BadAddress { gpa: q.desc, len: i.to_u64() } }
-    let w = m.window(q.desc + i.to_u64() * 16, 16)?
-    let d = Desc { addr: w.get64(0), len: w.get32(8), flags: w.get16(12), next: w.get16(14) }
-    if d.flags & INDIRECT != 0 { fail fc.mem.BadAddress { gpa: d.addr, len: 0 } }
-    d
+fn window(m: fc.mem.GuestMemory, gpa: u64, len: u64) -> fc.sys.Raw fails { BrokenQueue } {
+    try { m.window(gpa, len)? } catch { fc.mem.BadAddress { .. } => fail BrokenQueue {} }
 }
 
-/// Serves every request in the queue; answers whether any finished.
-fn Block.process(mut b: Block, m: fc.mem.GuestMemory) -> bool needs { fc.sys.Sys, std.Unsafe } {
-    let q = b.queue
-    let served = false
-    try {
-        let n = q.size.to_u64()
-        let avail = m.window(q.avail, 6 + n * 2)?
-        let used = m.window(q.used, 6 + n * 8)?
-        while avail.load16(2) != q.next_avail {
-            // More pending entries than the ring holds means the driver is broken.
-            if avail.load16(2).wrapping_sub(q.next_avail).to_u64() > n { b.status |= NEEDS_RESET; break }
-            let head = avail.get16(4 + (q.next_avail.to_u64() % n) * 2)
-            let written = b.serve(m, q, head)
-            let slot = 4 + (q.next_used.to_u64() % n) * 8
-            used.put32(slot, head.to_u32())
-            used.put32(slot + 4, written)
-            q.next_avail = q.next_avail.wrapping_add(1)
-            q.next_used = q.next_used.wrapping_add(1)
-            used.store16(2, q.next_used)
-            served = true
+/// Takes the next request, if there is one.
+pub fn Queue.pop(mut q: Queue, m: fc.mem.GuestMemory) -> Option<Chain> needs { std.Unsafe } fails { BrokenQueue } {
+    let n = q.size.to_u64()
+    if n == 0 { return .None }
+    let avail = window(m, q.avail, 6 + n * 2)?
+    let pending = avail.load16(2).wrapping_sub(q.next_avail).to_u64()
+    if pending == 0 { return .None }
+    if pending > n { fail BrokenQueue {} }
+    let head = avail.get16(4 + (q.next_avail.to_u64() % n) * 2)
+    q.next_avail = q.next_avail.wrapping_add(1)
+    .Some(Chain { head, segs: q.walk(m, head)? })
+}
+
+/// Puts back the request `pop` just took.
+pub fn Queue.unpop(mut q: Queue) { q.next_avail = q.next_avail.wrapping_sub(1) }
+
+fn Queue.walk(q: Queue, m: fc.mem.GuestMemory, head: u16) -> Vec<Seg> needs { std.Unsafe } fails { BrokenQueue } {
+    let table = window(m, q.desc, q.size.to_u64() * 16)?
+    let segs: Vec<Seg> = []
+    let at = head
+    while true {
+        // A chain longer than the queue has a loop in it.
+        if at.to_u32() >= q.size || segs.len() >= q.size.to_u64() { return [] }
+        let base = at.to_u64() * 16
+        let flags = table.get16(base + 12)
+        if flags & INDIRECT != 0 { return [] }
+        segs.push(Seg { addr: table.get64(base), len: table.get32(base + 8), write: flags & WRITE != 0 })
+        if flags & NEXT == 0 { return segs }
+        at = table.get16(base + 14)
+    }
+    segs
+}
+
+/// Returns a request to the driver, with `written` bytes put in its write segments.
+pub fn Queue.push_used(mut q: Queue, m: fc.mem.GuestMemory, head: u16, written: u32) needs { std.Unsafe } fails { BrokenQueue } {
+    let n = q.size.to_u64()
+    let used = window(m, q.used, 6 + n * 8)?
+    let slot = 4 + (q.next_used.to_u64() % n) * 8
+    used.put32(slot, head.to_u32())
+    used.put32(slot + 4, written)
+    q.next_used = q.next_used.wrapping_add(1)
+    used.store16(2, q.next_used)
+}
+
+/// The host windows of a chain's segments, or none if any lies outside guest memory.
+pub fn windows(m: fc.mem.GuestMemory, segs: [Seg]) -> Vec<fc.sys.Raw> {
+    let out: Vec<fc.sys.Raw> = []
+    for s in segs {
+        try { out.push(m.window(s.addr, s.len.to_u64())?) } catch { fc.mem.BadAddress { .. } => return [] }
+    }
+    out
+}
+
+pub fn total_len(w: [fc.sys.Raw]) -> u64 {
+    let n: u64 = 0
+    for r in w { n += r.len }
+    n
+}
+
+/// What a register write asks the device to do.
+@derive(Copy, Eq, Show)
+pub enum Event { Nothing, Activate, Notify(u32), ConfigWritten, Reset, Interrupt }
+
+pub struct Transport {
+    device_type: u32,
+    features: u64,
+    config: Vec<u8>,
+    /// The config bytes the driver may write.
+    writable_from: u64 = 0, writable_to: u64 = 0,
+    queues: Vec<Queue>,
+    status: u32 = 0, irq_status: u32 = 0, generation: u32 = 0,
+    features_select: u32 = 0, driver_select: u32 = 0, queue_select: u32 = 0,
+    acked: u64 = 0,
+}
+
+pub fn Transport.new(device_type: u32, features: u64, move config: Vec<u8>, queues: u64) -> Transport {
+    Transport { device_type, features: features | F_VERSION_1, config, queues: Vec.filled(queues, Queue {}) }
+}
+
+fn Transport.in_state(t: Transport, set: u32, clear: u32) -> bool { t.status & (set | clear) == set }
+
+pub fn Transport.is_active(t: Transport) -> bool { t.in_state(DRIVER_OK, FAILED | NEEDS_RESET) }
+
+pub fn Transport.has(t: Transport, feature: u64) -> bool { t.acked & (1 << feature) != 0 }
+
+/// Records that buffers were used; the caller then raises the interrupt line.
+pub fn Transport.mark_used(mut t: Transport) { t.irq_status |= 1 }
+
+/// Records a config change; the caller then raises the interrupt line.
+pub fn Transport.mark_config(mut t: Transport) { t.irq_status |= 2; t.generation = t.generation.wrapping_add(1) }
+
+pub fn Transport.break_down(mut t: Transport) { t.status |= NEEDS_RESET; t.irq_status |= 2 }
+
+pub fn Transport.read(t: Transport, offset: u64, size: u64) -> u64 {
+    if offset >= 0x100 {
+        let v: u64 = 0
+        for i in 0..size {
+            let at = offset - 0x100 + i
+            if at < t.config.len() { v |= t.config[at].to_u64() << (i * 8) }
         }
-    } catch { fc.mem.BadAddress { .. } => { b.status |= NEEDS_RESET } }
-    b.queue = q
-    if served { b.irq_status |= 1 }
-    served
+        return v
+    }
+    if size != 4 { return 0 }
+    let i = t.queue_select.to_u64()
+    let exists = i < t.queues.len()
+    match offset {
+        0x00 => 0x74726976,
+        0x04 => 2,
+        0x08 => t.device_type.to_u64(),
+        0x10 => if t.features_select < 2 { (t.features >> (t.features_select.to_u64() * 32)) & 0xffffffff } else { 0 },
+        0x34 => if exists { QUEUE_MAX.to_u64() } else { 0 },
+        0x44 => if exists && t.queues[i].ready { 1 } else { 0 },
+        0x60 => t.irq_status.to_u64(),
+        0x70 => t.status.to_u64(),
+        0xfc => t.generation.to_u64(),
+        _ => 0,
+    }
 }
 
-/// Runs the request at `head`; answers how many bytes it wrote to guest memory.
-fn Block.serve(b: Block, m: fc.mem.GuestMemory, q: Queue, head: u16) -> u32 needs { fc.sys.Sys, std.Unsafe } {
-    try {
-        let first = q.desc_at(m, head)?
-        if first.flags & WRITE != 0 || first.flags & NEXT == 0 { return 0 }
-        let header = m.window(first.addr, 16)?
-        let kind = header.get32(0)
-        let sector = header.get64(8)
-        // The chain is header, data segments, then one status byte the device writes.
-        let data: Vec<Desc> = []
-        let last = q.desc_at(m, first.next)?
-        while last.flags & NEXT != 0 {
-            if data.len() >= QUEUE_MAX.to_u64() { return 0 }
-            data.push(last)
-            last = q.desc_at(m, last.next)?
-        }
-        if last.flags & WRITE == 0 || last.len == 0 { return 0 }
-        let status = m.window(last.addr, 1)?
-        let (code, written) = b.execute(m, kind, sector, data)
-        status.put8(0, code)
-        written + 1
-    } catch { fc.mem.BadAddress { .. } => 0 }
-}
-
-const OK: u8 = 0
-const IOERR: u8 = 1
-const UNSUPPORTED: u8 = 2
-
-fn Block.execute(b: Block, m: fc.mem.GuestMemory, kind: u32, sector: u64, data: Vec<Desc>) -> (u8, u32) needs { fc.sys.Sys, std.Unsafe } {
-    match kind {
-        0 | 1 => b.transfer(m, kind == 0, sector, data),
-        4 => {
-            let ok = (fc.sys.Sys.fdatasync(b.disk.fd) ?? -1) == 0
-            (if ok { OK } else { IOERR }, 0)
+pub fn Transport.write(mut t: Transport, m: fc.mem.GuestMemory, offset: u64, size: u64, v: u64) -> Event {
+    if offset >= 0x100 {
+        if !t.in_state(DRIVER, FAILED | NEEDS_RESET) { return .Nothing }
+        let at = offset - 0x100
+        if at < t.writable_from || at + size > t.writable_to { return .Nothing }
+        for i in 0..size { t.config[at + i] = (v >> (i * 8)).to_u8() }
+        return .ConfigWritten
+    }
+    if size != 4 { return .Nothing }
+    let w = v.to_u32()
+    match offset {
+        0x14 => t.features_select = w,
+        0x24 => t.driver_select = w,
+        0x20 => {
+            if t.in_state(DRIVER, FEATURES_OK | FAILED | NEEDS_RESET) && t.driver_select < 2 {
+                let shift = t.driver_select.to_u64() * 32
+                let page = (w.to_u64() << shift) & t.features
+                t.acked = (t.acked & (0xffffffff00000000 >> shift)) | page
+            }
         },
-        8 => {
-            if data.len() != 1 || data[0].flags & WRITE == 0 || data[0].len < 20 { return (IOERR, 0) }
-            let id: Vec<u8> = []
-            for i in 0..20 { id.push(if i < b.disk.id.len() { b.disk.id.byte(i) } else { 0 }) }
-            try { m.write(data[0].addr, id)?; (OK, 20) } catch { fc.mem.BadAddress { .. } => (IOERR, 0) }
-        },
-        _ => (UNSUPPORTED, 0),
+        0x30 => t.queue_select = w,
+        0x50 => { if w.to_u64() < t.queues.len() && t.is_active() { return .Notify(w) } },
+        0x64 => { if t.in_state(DRIVER_OK, 0) { t.irq_status &= std.u32.MAX ^ w } },
+        0x70 => return t.set_status(m, w),
+        _ => t.configure_queue(offset, w),
     }
+    .Nothing
 }
 
-/// Reads from or writes to the disk, straight between the file and guest memory.
-fn Block.transfer(b: Block, m: fc.mem.GuestMemory, to_guest: bool, sector: u64, data: Vec<Desc>) -> (u8, u32) needs { fc.sys.Sys } {
-    if !to_guest && b.disk.read_only { return (IOERR, 0) }
-    let total: u64 = 0
-    for d in data {
-        if (d.flags & WRITE != 0) != to_guest { return (IOERR, 0) }
-        total += d.len.to_u64()
+fn lo(old: u64, v: u32) -> u64 { (old & 0xffffffff00000000) | v.to_u64() }
+fn hi(old: u64, v: u32) -> u64 { (old & 0xffffffff) | (v.to_u64() << 32) }
+
+fn Transport.configure_queue(mut t: Transport, offset: u64, v: u32) {
+    let i = t.queue_select.to_u64()
+    if i >= t.queues.len() || !t.in_state(FEATURES_OK, DRIVER_OK | FAILED) { return }
+    let q = t.queues[i]
+    match offset {
+        0x38 => q.size = v & 0xffff,
+        0x44 => q.ready = v == 1,
+        0x80 => q.desc = lo(q.desc, v),
+        0x84 => q.desc = hi(q.desc, v),
+        0x90 => q.avail = lo(q.avail, v),
+        0x94 => q.avail = hi(q.avail, v),
+        0xa0 => q.used = lo(q.used, v),
+        0xa4 => q.used = hi(q.used, v),
+        _ => {},
     }
-    if total % SECTOR != 0 || sector > b.disk.sectors || total / SECTOR > b.disk.sectors - sector { return (IOERR, 0) }
-    let off = sector * SECTOR
-    for d in data {
-        let window = try { m.window(d.addr, d.len.to_u64())? } catch { fc.mem.BadAddress { .. } => return (IOERR, 0) }
-        let ok = if to_guest { fc.sys.read_exact(b.disk.fd, window, off) } else { fc.sys.write_exact(b.disk.fd, window, off) }
-        if !ok { return (IOERR, 0) }
-        off += d.len.to_u64()
-    }
-    (OK, if to_guest { total.to_u32() } else { 0 })
+    t.queues[i] = q
 }
 
-/// Opens the file at `path` as a disk. A trailing partial sector is ignored.
-pub fn open_disk(path: str, read_only: bool, id: str) -> Disk needs { fc.sys.Sys } fails { fc.sys.Error } {
-    let fd = fc.sys.open(path, if read_only { fc.sys.O_RDONLY } else { fc.sys.O_RDWR })?
-    Disk { fd, sectors: fc.sys.file_size(fd)? / SECTOR, read_only, id: id.clone() }
+/// Moves the device status along the one path the specification allows.
+fn Transport.set_status(mut t: Transport, m: fc.mem.GuestMemory, v: u32) -> Event {
+    if v & FAILED != 0 { t.status |= FAILED; return .Nothing }
+    if v == 0 {
+        t.status = 0
+        t.irq_status = 0
+        t.features_select = 0
+        t.driver_select = 0
+        t.queue_select = 0
+        t.acked = 0
+        for i in 0..t.queues.len() { t.queues[i] = Queue {} }
+        return .Reset
+    }
+    let next = match t.status {
+        0 => ACKNOWLEDGE,
+        1 => ACKNOWLEDGE | DRIVER,
+        3 => ACKNOWLEDGE | DRIVER | FEATURES_OK,
+        11 => ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK,
+        _ => return .Nothing,
+    }
+    if v != next { return .Nothing }
+    t.status = v
+    if v & DRIVER_OK == 0 { return .Nothing }
+    for q in t.queues {
+        if !q.is_valid(m) { t.break_down(); return .Interrupt }
+    }
+    .Activate
 }

@@ -1,0 +1,134 @@
+/// The API's transport: just enough HTTP/1.1 over a Unix socket, after the `micro_http` crate.
+namespace fc.http
+
+const MAX_BODY: u64 = 51200
+const MAX_HEAD: u64 = 8192
+const MAX_CONNS: u64 = 10
+
+pub struct Request { method: str, path: str, body: str }
+
+pub enum Parsed {
+    Incomplete,
+    /// The head is complete and the client waits for permission to send the body.
+    Expects,
+    Bad(str),
+    /// A request, and how many bytes of the buffer it took.
+    Ready(Request, u64),
+}
+
+/// Reads one request from the front of `buf`.
+pub fn parse(buf: [u8]) -> Parsed {
+    let end: u64 = 0
+    for i in 3..buf.len() {
+        if buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n' && buf[i - 3] == '\r' { end = i + 1; break }
+    }
+    if end == 0 { return if buf.len() > MAX_HEAD { .Bad("Request header too large.") } else { .Incomplete } }
+    let head = std.bytes.to_str(buf[0..end - 4]) ?? ""
+    let lines = std.text.split(head, "\r\n")
+    let words = std.text.split(lines[0], " ")
+    if words.len() != 3 || (words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0") { return .Bad("Invalid HTTP request line.") }
+    let length: u64 = 0
+    let expects = false
+    for i in 1..lines.len() {
+        let colon = std.text.find(lines[i], ":") ?? 0
+        if colon == 0 { return .Bad("Invalid header.") }
+        let name = std.text.lower(lines[i][0..colon])
+        let value = std.text.trim(lines[i][colon + 1..lines[i].len()])
+        if name == "content-length" {
+            length = std.text.parse_u64(value) ?? std.u64.MAX
+            if length > MAX_BODY { return .Bad("Request payload with size $value is larger than the limit of $MAX_BODY allowed by server.") }
+        }
+        if name == "transfer-encoding" { return .Bad("Transfer-Encoding is not supported.") }
+        if name == "expect" { expects = true }
+    }
+    if buf.len() < end + length { return if expects && buf.len() == end { .Expects } else { .Incomplete } }
+    let .Some(body) = text(buf[end..end + length]) else { return .Bad("The body is not UTF-8.") }
+    .Ready(Request { method: words[0].clone(), path: words[1].clone(), body }, end + length)
+}
+
+fn text(b: [u8]) -> Option<str> { try { .Some(std.bytes.to_str(b)?) } catch { std.Malformed { .. } => .None } }
+
+struct Conn { fd: i32, buf: Vec<u8>, polled: Option<u64> = .None }
+
+pub struct Server { listener: i32, conns: Vec<Conn>, scratch: fc.sys.Raw, polled: Option<u64> = .None }
+
+/// A server listening at `path`, or one that never hears anything when the API is off.
+pub fn open(path: Option<str>) -> Server needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let listener: i32 = -1
+    if path is .Some(p) { listener = fc.sys.unix_listen(p)? }
+    Server { listener, conns: [], scratch: fc.sys.alloc(65536)? }
+}
+
+pub fn Server.is_on(s: Server) -> bool { s.listener >= 0 }
+
+pub fn Server.watch(mut s: Server, mut p: fc.sys.PollSet) needs { std.Unsafe } {
+    if !s.is_on() { return }
+    s.polled = if s.conns.len() < MAX_CONNS { .Some(p.add(s.listener, fc.sys.POLLIN)) } else { .None }
+    for i in 0..s.conns.len() { s.conns[i].polled = .Some(p.add(s.conns[i].fd, fc.sys.POLLIN)) }
+}
+
+/// The complete requests that have arrived, each with the connection to answer on. A client gets
+/// one request handled per turn of the event loop.
+pub fn Server.receive(mut s: Server, p: fc.sys.PollSet) -> Vec<(i32, Request)> needs { fc.sys.Sys, std.Unsafe } {
+    let out: Vec<(i32, Request)> = []
+    let i: u64 = 0
+    while i < s.conns.len() {
+        let ready = if s.conns[i].polled is .Some(at) { p.ready(at) != 0 } else { false }
+        s.conns[i].polled = .None
+        let n: i64 = 1
+        if ready {
+            n = fc.sys.Sys.read(s.conns[i].fd, s.scratch.addr, s.scratch.len) ?? -1
+            if n > 0 { s.conns[i].buf.push_bytes(s.scratch.sub(0, n.to_u64()).to_vec()) }
+        }
+        let keep = n > 0
+        if keep && s.conns[i].buf.len() > 0 {
+            let fd = s.conns[i].fd
+            match parse(s.conns[i].buf) {
+                .Incomplete => {},
+                .Expects => { if ready { s.send(fd, "HTTP/1.1 100 Continue\r\n\r\n") } },
+                .Bad(why) => { s.reply(fd, fault(why)); keep = false },
+                .Ready(r, used) => { s.conns[i].buf.consume(used); out.push((fd, move r)) },
+            }
+        }
+        if keep { i += 1; continue }
+        let _ = fc.sys.Sys.close(s.conns[i].fd) ?? -1
+        let last = s.conns.len() - 1
+        if i != last { s.conns.swap(i, last) }
+        s.conns.truncate(last)
+    }
+    if s.polled is .Some(at) {
+        if p.ready(at) != 0 {
+            let fd = fc.sys.Sys.accept4(s.listener, 0, 0, 0x80800) ?? -1
+            if fd >= 0 { s.conns.push(Conn { fd, buf: [] }) }
+        }
+    }
+    s.polled = .None
+    out
+}
+
+/// An answer: 204 with no body, 200 with JSON, or 400 with a fault.
+pub struct Reply { status: u64, body: str }
+
+pub fn ok() -> Reply { Reply { status: 204, body: "" } }
+pub fn data(json: str) -> Reply { Reply { status: 200, body: json.clone() } }
+pub fn fault(why: str) -> Reply { Reply { status: 400, body: "{\"fault_message\":${fc.config.quote(why)}}" } }
+
+fn Server.send(s: Server, fd: i32, text: str) needs { fc.sys.Sys, std.Unsafe } {
+    let bytes = std.bytes.of_str(text)
+    let done: u64 = 0
+    let tries: u64 = 0
+    while done < bytes.len() && tries < 1000 {
+        let n = std.num.min(bytes.len() - done, s.scratch.len)
+        s.scratch.put_bytes(0, bytes[done..done + n])
+        // MSG_NOSIGNAL: a client that left must not kill the VMM.
+        let sent = fc.sys.Sys.send(fd, s.scratch.addr, n, 0x4000) ?? 0
+        if sent <= 0 { tries += 1; let _ = fc.sys.Sys.usleep(1000) } else { done += sent.to_u64() }
+    }
+}
+
+pub fn Server.reply(s: Server, fd: i32, r: Reply) needs { fc.sys.Sys, std.Unsafe } {
+    let reason = match r.status { 200 => "OK", 204 => "No Content", _ => "Bad Request" }
+    let head = "HTTP/1.1 ${r.status} $reason\r\nServer: Firecracker API\r\nConnection: keep-alive\r\n"
+    if r.status != 204 { head.push("Content-Type: application/json\r\nContent-Length: ${r.body.len()}\r\n") }
+    s.send(fd, "$head\r\n${r.body}")
+}

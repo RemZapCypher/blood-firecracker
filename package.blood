@@ -4,6 +4,8 @@ Package {
     entry: "fc.main"
     ffi: Ffi {
         symbols: ["ioctl", "mmap", "open", "close", "pread", "pwrite", "read", "write", "poll", "lseek",
-            "fdatasync", "tcgetattr", "tcsetattr", "_exit"]
+            "fdatasync", "readv", "writev", "memcpy", "getrandom", "madvise", "eventfd", "socket", "bind",
+            "connect", "listen", "accept4", "send", "usleep", "gettid", "getpid", "tgkill", "pthread_sigmask",
+            "sigtimedwait", "tcgetattr", "tcsetattr", "_exit"]
     }
 }

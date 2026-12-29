@@ -1,96 +1,262 @@
-/// The `--config-file` JSON, the parts of it this VMM supports. A section it does not support is
-/// refused when set, never silently ignored.
+/// The microVM's configuration, from `vmm_config` and `resources.rs`. The API's PUT and PATCH
+/// bodies and the sections of a `--config-file` are the same JSON and go through the same
+/// setters. A field this VMM does not know or support is refused, never silently ignored.
 namespace fc.config
 
 pub const DEFAULT_CMDLINE: str = "reboot=k panic=1 nomodule 8250.nr_uarts=0 i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce"
 pub const MAX_VCPUS: u64 = 32
 
-pub struct Drive { id: str, path: str, root: bool, read_only: bool, partuuid: Option<str> }
+@derive(Copy, Eq, Show)
+pub struct Rate { size: u64 = 0, burst: u64 = 0, refill_ms: u64 = 0 }
+@derive(Copy, Eq, Show)
+pub struct Rates { bandwidth: Rate = Rate {}, ops: Rate = Rate {} }
+
+pub struct Drive { id: str, path: str, root: bool, read_only: bool, partuuid: Option<str>, cache: str, rates: Rates }
+pub struct Iface { id: str, tap: str, mac: Option<str>, mtu: Option<u64>, rx: Rates, tx: Rates }
+pub struct VsockConfig { cid: u64, path: str }
+pub struct BalloonConfig { amount_mib: u64, deflate_on_oom: bool, interval_s: u64 }
 
 pub struct Config {
-    kernel: str,
-    initrd: Option<str>,
-    boot_args: str,
+    id: str,
+    /// Empty until a boot source is set.
+    kernel: str = "",
+    initrd: Option<str> = .None,
+    boot_args: Option<str> = .None,
     drives: Vec<Drive>,
+    ifaces: Vec<Iface>,
+    vsock: Option<VsockConfig> = .None,
+    balloon: Option<BalloonConfig> = .None,
+    entropy: Option<Rates> = .None,
     vcpus: u64 = 1,
     mem_mib: u64 = 128,
     smt: bool = false,
 }
 
-const UNSUPPORTED: [str; 11] = [
-    "cpu-config", "balloon", "vsock", "logger", "metrics", "mmds-config", "entropy",
-    "memory-hotplug", "network-interfaces", "pmem", "device-passthrough",
+const NOT_YET: [str; 7] = [
+    "cpu-config", "logger", "metrics", "mmds-config", "memory-hotplug", "pmem", "device-passthrough",
 ]
 
-fn invalid(what: str) -> fc.sys.Error { fc.sys.Error { what: "invalid configuration: $what" } }
+fn invalid(what: str) -> fc.sys.Error { fc.sys.Error { what: what.clone() } }
 
-pub fn parse(text: str) -> Config fails { fc.sys.Error } {
-    try { read(std.json.Cursor.new(std.bytes.of_str(text)))? } catch {
+pub fn new(id: str) -> Config { Config { id: id.clone(), drives: [], ifaces: [] } }
+
+/// Refuses a field outside `names`, as serde's `deny_unknown_fields` does.
+fn known(c: std.json.Cursor, names: [str]) fails { std.json.Bad, fc.sys.Error } {
+    let it = c
+    while it.next_field()? is .Some(f) {
+        let found = false
+        for n in names { if f.key_eq(n) { found = true } }
+        if !found { fail invalid("unknown or unsupported field `${f.key_str()?}`") }
+    }
+}
+
+fn is_id(id: str) -> bool {
+    if id.len() == 0 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Reads a whole `--config-file`.
+pub fn parse(text: str, id: str) -> Config fails { fc.sys.Error } {
+    let out = new(id)
+    try { out.read(std.json.Cursor.new(std.bytes.of_str(text)))? } catch {
         std.json.Bad { .. } => fail invalid("malformed JSON, or a field that is missing or has the wrong type"),
         fc.sys.Error { what } => fail fc.sys.Error { what },
     }
-}
-
-fn read(c: std.json.Cursor) -> Config fails { std.json.Bad, fc.sys.Error } {
-    for name in UNSUPPORTED {
-        if c.opt_field(name)? is .Some(section) {
-            let raw = section.raw()?
-            if raw.len() > 2 { fail invalid("section $name is not supported yet") }
-        }
-    }
-    let boot = c.field("boot-source")?
-    let out = Config {
-        kernel: boot.field("kernel_image_path")?.as_str()?,
-        initrd: boot.opt_str("initrd_path")?,
-        boot_args: boot.opt_str("boot_args")? ?? DEFAULT_CMDLINE,
-        drives: [],
-    }
-    if c.opt_field("machine-config")? is .Some(machine) {
-        out.vcpus = machine.field("vcpu_count")?.as_u64()?
-        out.mem_mib = machine.field("mem_size_mib")?.as_u64()?
-        out.smt = machine.bool_or("smt", false)?
-        if machine.opt_str("huge_pages")? is .Some(pages) {
-            if pages != "None" { fail invalid("huge_pages is not supported yet") }
-        }
-    }
-    if out.vcpus == 0 || out.vcpus > MAX_VCPUS { fail invalid("vcpu_count must be between 1 and 32") }
-    if out.smt && out.vcpus > 1 && out.vcpus % 2 != 0 { fail invalid("vcpu_count must be 1 or even with smt") }
-    if out.mem_mib == 0 || out.mem_mib > 1048576 { fail invalid("mem_size_mib must be between 1 and 1048576") }
-    if c.opt_field("drives")? is .Some(list) {
-        let it = list
-        while it.next_elem()? is .Some(d) {
-            let drive = read_drive(d)?
-            // The root drive goes first, so that the guest calls it vda.
-            let root = drive.root
-            out.drives.push(move drive)
-            let at = out.drives.len() - 1
-            if root { while at > 0 { out.drives.swap(at, at - 1); at -= 1 } }
-        }
-    }
-    let roots: u64 = 0
-    for d in out.drives { if d.root { roots += 1 } }
-    if roots > 1 { fail invalid("more than one root device") }
-    if out.drives.len() > 19 { fail invalid("more than 19 drives") }
     out
 }
 
-fn read_drive(d: std.json.Cursor) -> Drive fails { std.json.Bad, fc.sys.Error } {
-    let id = d.field("drive_id")?.as_str()?
-    for name in ["rate_limiter", "socket"] {
-        if d.opt_field(name)? is .Some(_) { fail invalid("drive $id: $name is not supported yet") }
+fn Config.read(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    for name in NOT_YET {
+        if j.opt_field(name)? is .Some(section) {
+            if section.raw()?.len() > 2 { fail invalid("section $name is not supported yet") }
+        }
     }
-    Drive {
-        path: d.field("path_on_host")?.as_str()?,
-        root: d.field("is_root_device")?.as_bool()?,
-        read_only: d.bool_or("is_read_only", false)?,
-        partuuid: d.opt_str("partuuid")?,
-        id,
+    known(j, ["boot-source", "drives", "machine-config", "network-interfaces", "vsock", "balloon", "entropy",
+        "cpu-config", "logger", "metrics", "mmds-config", "memory-hotplug", "pmem", "device-passthrough"])?
+    c.set_boot(j.field("boot-source")?)?
+    if j.opt_field("machine-config")? is .Some(s) { c.set_machine(s, true)? }
+    if j.opt_field("drives")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(d) { c.put_drive(d)? }
     }
+    if j.opt_field("network-interfaces")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(d) { c.put_iface(d)? }
+    }
+    if j.opt_field("vsock")? is .Some(s) { c.set_vsock(s)? }
+    if j.opt_field("balloon")? is .Some(s) { c.set_balloon(s)? }
+    if j.opt_field("entropy")? is .Some(s) { c.set_entropy(s)? }
+}
+
+pub fn Config.set_boot(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["kernel_image_path", "initrd_path", "boot_args"])?
+    let kernel = j.field("kernel_image_path")?.as_str()?
+    if kernel == "" { fail invalid("Boot source error: the kernel path is empty") }
+    c.initrd = j.opt_str("initrd_path")?
+    c.boot_args = j.opt_str("boot_args")?
+    c.kernel = move kernel
+}
+
+/// Sets the machine's shape: all of it (`whole`), or only the fields given.
+pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["vcpu_count", "mem_size_mib", "smt", "huge_pages", "track_dirty_pages", "cpu_template"])?
+    let vcpus = c.vcpus
+    let mem = c.mem_mib
+    let smt = if whole { false } else { c.smt }
+    let given = false
+    if whole || j.opt_field("vcpu_count")? is .Some(_) { vcpus = j.field("vcpu_count")?.as_u64()?; given = true }
+    if whole || j.opt_field("mem_size_mib")? is .Some(_) { mem = j.field("mem_size_mib")?.as_u64()?; given = true }
+    if j.opt_bool("smt")? is .Some(b) { smt = b; given = true }
+    if j.opt_bool("track_dirty_pages")? is .Some(b) {
+        if b { fail invalid("track_dirty_pages is not supported yet") }
+        given = true
+    }
+    for name in ["huge_pages", "cpu_template"] {
+        if j.opt_str(name)? is .Some(v) {
+            if v != "None" { fail invalid("$name is not supported yet") }
+            given = true
+        }
+    }
+    if !given { fail invalid("Empty PATCH request.") }
+    if vcpus == 0 || vcpus > MAX_VCPUS || (smt && vcpus > 1 && vcpus % 2 != 0) {
+        fail invalid("Machine config error: The number of vCPUs must be greater than 0, at most 32, and must be 1 or an even number if SMT is enabled.")
+    }
+    if mem == 0 || mem > 1048576 { fail invalid("Machine config error: The memory size (MiB) is either 0 or exceeds the architectural maximum.") }
+    if c.balloon is .Some(b) {
+        if b.amount_mib > mem { fail invalid("Machine config error: The memory size (MiB) is smaller than the previously set balloon device target size.") }
+    }
+    c.vcpus = vcpus
+    c.mem_mib = mem
+    c.smt = smt
+}
+
+fn read_rate(j: std.json.Cursor) -> Rate fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["size", "one_time_burst", "refill_time"])?
+    Rate { size: j.field("size")?.as_u64()?, burst: j.u64_or("one_time_burst", 0)?, refill_ms: j.field("refill_time")?.as_u64()? }
+}
+
+/// Reads rate limits over `old`: a bucket that is not given keeps its value.
+pub fn read_rates(j: Option<std.json.Cursor>, old: Rates) -> Rates fails { std.json.Bad, fc.sys.Error } {
+    let .Some(r) = j else { return old }
+    known(r, ["bandwidth", "ops"])?
+    let out = old
+    if r.opt_field("bandwidth")? is .Some(b) { out.bandwidth = read_rate(b)? }
+    if r.opt_field("ops")? is .Some(b) { out.ops = read_rate(b)? }
+    out
+}
+
+pub fn Rates.limiter(r: Rates) -> fc.limiter.Limiter {
+    fc.limiter.Limiter {
+        bandwidth: fc.limiter.Bucket.new(r.bandwidth.size, r.bandwidth.burst, r.bandwidth.refill_ms),
+        ops: fc.limiter.Bucket.new(r.ops.size, r.ops.burst, r.ops.refill_ms),
+    }
+}
+
+pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["drive_id", "path_on_host", "is_root_device", "is_read_only", "partuuid", "cache_type", "rate_limiter", "io_engine"])?
+    let d = Drive {
+        id: j.field("drive_id")?.as_str()?,
+        path: j.field("path_on_host")?.as_str()?,
+        root: j.field("is_root_device")?.as_bool()?,
+        read_only: j.bool_or("is_read_only", false)?,
+        partuuid: j.opt_str("partuuid")?,
+        cache: j.str_or("cache_type", "Unsafe")?,
+        rates: read_rates(j.opt_field("rate_limiter")?, Rates {})?,
+    }
+    if !is_id(d.id) { fail invalid("invalid drive id ${d.id}") }
+    if d.cache != "Unsafe" && d.cache != "Writeback" { fail invalid("cache_type must be Unsafe or Writeback") }
+    if j.str_or("io_engine", "Sync")? != "Sync" { fail invalid("io_engine Async is not supported yet") }
+    let at = c.drives.len()
+    for i in 0..c.drives.len() {
+        if c.drives[i].id == d.id { at = i }
+        else if d.root && c.drives[i].root { fail invalid("Drive config error: A root block device already exists!") }
+    }
+    let root = d.root
+    if at < c.drives.len() { c.drives[at] = move d } else {
+        if c.device_count() >= 19 { fail invalid("too many devices: at most 19") }
+        c.drives.push(move d)
+    }
+    // The root drive goes first, so that the guest calls it vda.
+    if root { while at > 0 { c.drives.swap(at, at - 1); at -= 1 } }
+}
+
+pub fn Config.device_count(c: Config) -> u64 {
+    c.drives.len() + c.ifaces.len() + (if c.vsock is .Some(_) { 1 } else { 0 })
+        + (if c.balloon is .Some(_) { 1 } else { 0 }) + (if c.entropy is .Some(_) { 1 } else { 0 })
+}
+
+/// The six bytes of a `aa:bb:cc:dd:ee:ff` address.
+pub fn parse_mac(s: str) -> Option<[u8; 6]> {
+    if s.len() != 17 { return .None }
+    let out: [u8; 6] = [0; 6]
+    for i in 0..6 {
+        if i > 0 && s.byte(i * 3 - 1) != ':' { return .None }
+        let .Some(hi) = hex_value(s.byte(i * 3)) else { return .None }
+        let .Some(lo) = hex_value(s.byte(i * 3 + 1)) else { return .None }
+        out[i] = hi * 16 + lo
+    }
+    .Some(out)
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+pub fn Config.put_iface(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["iface_id", "host_dev_name", "guest_mac", "mtu", "rx_rate_limiter", "tx_rate_limiter"])?
+    let n = Iface {
+        id: j.field("iface_id")?.as_str()?,
+        tap: j.field("host_dev_name")?.as_str()?,
+        mac: j.opt_str("guest_mac")?,
+        mtu: j.opt_u64("mtu")?,
+        rx: read_rates(j.opt_field("rx_rate_limiter")?, Rates {})?,
+        tx: read_rates(j.opt_field("tx_rate_limiter")?, Rates {})?,
+    }
+    if !is_id(n.id) { fail invalid("invalid interface id ${n.id}") }
+    if n.mtu is .Some(m) { if m < 68 || m > 65535 { fail invalid("Network config error: invalid MTU $m") } }
+    if n.mac is .Some(m) {
+        if parse_mac(m) is .None { fail invalid("Network config error: invalid MAC address $m") }
+        for o in c.ifaces {
+            if o.id != n.id && (o.mac ?? "") == m { fail invalid("Network config error: The MAC address is already in use: $m") }
+        }
+    }
+    for i in 0..c.ifaces.len() { if c.ifaces[i].id == n.id { c.ifaces[i] = move n; return } }
+    if c.device_count() >= 19 { fail invalid("too many devices: at most 19") }
+    c.ifaces.push(move n)
+}
+
+pub fn Config.set_vsock(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["vsock_id", "guest_cid", "uds_path"])?
+    let cid = j.field("guest_cid")?.as_u64()?
+    if cid < 3 || cid >= std.u32.MAX.to_u64() { fail invalid("Vsock config error: guest_cid must be at least 3") }
+    c.vsock = .Some(VsockConfig { cid, path: j.field("uds_path")?.as_str()? })
+}
+
+pub fn Config.set_balloon(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["amount_mib", "deflate_on_oom", "stats_polling_interval_s"])?
+    let amount_mib = j.field("amount_mib")?.as_u64()?
+    if amount_mib > c.mem_mib { fail invalid("Balloon config error: Amount of pages requested cannot be bigger than the guest memory") }
+    c.balloon = .Some(BalloonConfig {
+        amount_mib, deflate_on_oom: j.field("deflate_on_oom")?.as_bool()?, interval_s: j.u64_or("stats_polling_interval_s", 0)?,
+    })
+}
+
+pub fn Config.set_entropy(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["rate_limiter"])?
+    c.entropy = .Some(read_rates(j.opt_field("rate_limiter")?, Rates {})?)
 }
 
 /// The full kernel command line.
 pub fn Config.cmdline(c: Config) -> str {
-    let out = c.boot_args.clone()
+    let out = c.boot_args.clone() ?? DEFAULT_CMDLINE.clone()
     out.push(" pci=off")
     for d in c.drives {
         if d.root {
@@ -101,7 +267,7 @@ pub fn Config.cmdline(c: Config) -> str {
             }
         }
     }
-    for i in 0..c.drives.len() {
+    for i in 0..c.device_count() {
         let page = 786433 + i // 0xc0001000 >> 12
         out.push(" virtio_mmio.device=4K@0x")
         out.push(hex(page * 4096))
@@ -118,5 +284,52 @@ fn hex(v: u64) -> str {
         if d != 0 { started = true }
         if started || i == 15 { out.push_byte(if d < 10 { '0' + d } else { 'a' + (d - 10) }) }
     }
+    out
+}
+
+/// `s` as a JSON string.
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+fn opt(s: Option<str>) -> str { if s is .Some(v) { quote(v) } else { "null" } }
+
+fn Rate.json(r: Rate) -> str { "{\"size\":${r.size},\"one_time_burst\":${r.burst},\"refill_time\":${r.refill_ms}}" }
+
+fn Rates.json(r: Rates) -> str {
+    if r.bandwidth.size == 0 && r.ops.size == 0 { return "null" }
+    let b = if r.bandwidth.size == 0 { "null" } else { r.bandwidth.json() }
+    let o = if r.ops.size == 0 { "null" } else { r.ops.json() }
+    "{\"bandwidth\":$b,\"ops\":$o}"
+}
+
+pub fn Config.machine_json(c: Config) -> str {
+    "{\"vcpu_count\":${c.vcpus},\"mem_size_mib\":${c.mem_mib},\"smt\":${c.smt},\"track_dirty_pages\":false,\"huge_pages\":\"None\"}"
+}
+
+pub fn BalloonConfig.json(b: BalloonConfig) -> str {
+    "{\"amount_mib\":${b.amount_mib},\"deflate_on_oom\":${b.deflate_on_oom},\"stats_polling_interval_s\":${b.interval_s}}"
+}
+
+/// The whole configuration, in the shape `--config-file` takes.
+pub fn Config.json(c: Config) -> str {
+    let out = "{\"boot-source\":{\"kernel_image_path\":${quote(c.kernel)},\"initrd_path\":${opt(c.initrd)},\"boot_args\":${opt(c.boot_args)}}"
+    out.push(",\"machine-config\":${c.machine_json()},\"drives\":[")
+    for i in 0..c.drives.len() {
+        let d = c.drives[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"drive_id\":${quote(d.id)},\"path_on_host\":${quote(d.path)},\"is_root_device\":${d.root},\"is_read_only\":${d.read_only},\"partuuid\":${opt(d.partuuid)},\"cache_type\":${quote(d.cache)},\"io_engine\":\"Sync\",\"rate_limiter\":${d.rates.json()}}")
+    }
+    out.push("],\"network-interfaces\":[")
+    for i in 0..c.ifaces.len() {
+        let n = c.ifaces[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"iface_id\":${quote(n.id)},\"host_dev_name\":${quote(n.tap)},\"guest_mac\":${opt(n.mac)}")
+        if n.mtu is .Some(m) { out.push(",\"mtu\":$m") }
+        out.push(",\"rx_rate_limiter\":${n.rx.json()},\"tx_rate_limiter\":${n.tx.json()}}")
+    }
+    out.push("]")
+    if c.vsock is .Some(v) { out.push(",\"vsock\":{\"guest_cid\":${v.cid},\"uds_path\":${quote(v.path)}}") }
+    if c.balloon is .Some(b) { out.push(",\"balloon\":${b.json()}") }
+    if c.entropy is .Some(r) { out.push(",\"entropy\":{\"rate_limiter\":${r.json()}}") }
+    out.push("}")
     out
 }
