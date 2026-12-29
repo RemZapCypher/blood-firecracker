@@ -170,6 +170,10 @@ pub const MEMORY_HOTPLUG: str = """
     state_agg* state_count state_fails
     """
 
+pub const VHOST_USER: str = """
+    activate_fails cfg_fails init_time_us= activate_time_us= config_change_time_us=
+    """
+
 /// One group's counters. Its owner serializes access.
 pub struct Counters { names: str, now: Vec<u64>, then: Vec<u64> }
 
@@ -326,6 +330,7 @@ fn report(mut d: fc.vmm.Devices, mut out: str) {
     total = new(NET)
     for i in 0..d.nets.len() { total.include(d.nets[i].counts); out.push(",\"net_${d.nets[i].id}\":${d.nets[i].counts.json()}") }
     out.push(",\"net\":${total.json()}")
+    for i in 0..d.vhosts.len() { out.push(",\"vhost_user_block_${d.vhosts[i].id}\":${d.vhosts[i].counts.json()}") }
     total = new(PMEM)
     for i in 0..d.pmems.len() { total.include(d.pmems[i].counts); out.push(",\"pmem_${d.pmems[i].id}\":${d.pmems[i].counts.json()}") }
     out.push(",\"pmem\":${total.json()}")

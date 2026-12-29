@@ -12,7 +12,7 @@ const DRIVER: u32 = 2
 const DRIVER_OK: u32 = 4
 const FEATURES_OK: u32 = 8
 const NEEDS_RESET: u32 = 64
-const FAILED: u32 = 128
+pub const FAILED: u32 = 128
 
 pub const F_EVENT_IDX: u64 = 29
 pub const F_VERSION_1: u64 = 4294967296
@@ -146,6 +146,8 @@ pub struct Transport {
     status: u32 = 0, irq_status: u32 = 0, generation: u32 = 0,
     features_select: u32 = 0, driver_select: u32 = 0, queue_select: u32 = 0,
     acked: u64 = 0,
+    /// Another process serves the queues, and raises interrupts without telling this one.
+    outside: bool = false,
 }
 
 pub fn Transport.new(device_type: u32, features: u64, move config: Vec<u8>, queues: u64) -> Transport {
@@ -197,7 +199,7 @@ pub fn Transport.read(t: Transport, offset: u64, size: u64) -> u64 {
         0x10 => if t.features_select < 2 { (t.features >> (t.features_select.to_u64() * 32)) & 0xffffffff } else { 0 },
         0x34 => if exists { QUEUE_MAX.to_u64() } else { 0 },
         0x44 => if exists && t.queues[i].ready { 1 } else { 0 },
-        0x60 => t.irq_status.to_u64(),
+        0x60 => t.irq_status.to_u64() | (if t.outside { 1 } else { 0 }),
         0x70 => t.status.to_u64(),
         0xfc => t.generation.to_u64(),
         _ => 0,

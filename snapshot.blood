@@ -222,6 +222,7 @@ fn restore_vcpu(mut r: fc.state.Reader, fd: i32, buf: fc.sys.Raw) -> Tsc needs {
 
 /// Saves the paused microVM: its state to `path`, its memory to `memory`.
 pub fn create(vm: fc.vmm.Vm, c: fc.config.Config, path: str, memory: str, diff: bool, sync: bool) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    if c.has_vhost() { fail fc.sys.Error { what: "Cannot create a snapshot: vhost-user block devices do not support it" } }
     let m = vm.mem
     let settled = vm.devices.with { mut d => d.settle(m) }
     for slot in settled { vm.interrupt(slot) }

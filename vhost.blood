@@ -1,0 +1,139 @@
+/// A block device served by another process over the vhost-user protocol, from
+/// `devices/virtio/{vhost_user,block/vhost_user}`. That process maps the guest's memory and runs its
+/// queue; this one only introduces them.
+namespace fc.vhost
+
+const GET_FEATURES: u32 = 1
+const SET_FEATURES: u32 = 2
+const SET_OWNER: u32 = 3
+const SET_MEM_TABLE: u32 = 5
+const SET_VRING_NUM: u32 = 8
+const SET_VRING_ADDR: u32 = 9
+const SET_VRING_BASE: u32 = 10
+const SET_VRING_KICK: u32 = 12
+const SET_VRING_CALL: u32 = 13
+const GET_PROTOCOL_FEATURES: u32 = 15
+const SET_PROTOCOL_FEATURES: u32 = 16
+const SET_VRING_ENABLE: u32 = 18
+const GET_CONFIG: u32 = 24
+/// The feature bit that says the two processes negotiate more between themselves.
+const F_PROTOCOL: u64 = 30
+const PROTOCOL_CONFIG: u64 = 9
+const CONFIG_SIZE: u64 = 60
+
+pub struct Vhost {
+    counts: fc.metrics.Counters, t: fc.virtio.Transport, id: str, sock: i32,
+    /// The eventfds that tell the other process of work, and the guest of results.
+    kick: i32, call: i32,
+    /// The features the two processes agreed on.
+    agreed: u64,
+    /// The other process has the queue.
+    started: bool = false,
+}
+
+fn lost(what: str) -> fc.sys.Error { fc.sys.Error { what: "vhost-user: $what" } }
+
+/// Sends one message, and answers with the reply's payload if `wants` bytes of one are due.
+fn talk(sock: i32, request: u32, payload: [u8], fds: [i32], wants: u64) -> Vec<u8> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let out: Vec<u8> = []
+    for v in [request, 1, payload.len().to_u32()] { out.push_u32_le(v) }
+    out.push_bytes(payload)
+    if !fc.sys.send_with(sock, out, fds)? { fail lost("cannot send request $request") }
+    if wants == 0 { return [] }
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    let need = 12 + wants
+    let got: u64 = 0
+    while got < need {
+        let p = b.sub(2048, 8)
+        p.put32(0, sock.to_u32())
+        p.put32(4, fc.sys.POLLIN.to_u32())
+        if (fc.sys.Sys.poll(p.addr, 1, 5000) ?? 0) != 1 { fail lost("no answer to request $request") }
+        let n = fc.sys.Sys.read(sock, b.addr + got, need - got) ?? 0
+        if n <= 0 { fail lost("the other side hung up at request $request") }
+        got += n.to_u64()
+        if got >= 12 && (b.get32(0) != request || b.get32(8).to_u64() != wants) { fail lost("unexpected answer to request $request") }
+    }
+    b.sub(12, wants).to_vec()
+}
+
+fn number(v: u64) -> Vec<u8> { let b: Vec<u8> = []; b.push_u64_le(v); b }
+fn state(index: u32, v: u32) -> Vec<u8> { let b: Vec<u8> = []; b.push_u32_le(index); b.push_u32_le(v); b }
+
+fn get_config(sock: i32) -> Vec<u8> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let ask: Vec<u8> = []
+    // Offset, size, and the flag for writable fields.
+    for v in [0u32, CONFIG_SIZE.to_u32(), 1] { ask.push_u32_le(v) }
+    for _ in 0..CONFIG_SIZE { ask.push(0) }
+    let r = talk(sock, GET_CONFIG, ask, [], 12 + CONFIG_SIZE)?
+    r[12..12 + CONFIG_SIZE].to_vec()
+}
+
+/// Connects to the process behind `path`, which then serves a disk whose interrupt line is `gsi`.
+pub fn open(vm: i32, gsi: u32, id: str, path: str, writeback: bool) -> Vhost needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let start = std.perf.now_ns()
+    let sock = fc.sys.unix_connect(path)?
+    let _ = talk(sock, SET_OWNER, [], [], 0)?
+    let offered = std.bytes.load_u64_le(talk(sock, GET_FEATURES, [], [], 8)?, 0)
+    let mine = fc.virtio.F_VERSION_1 | (1 << fc.virtio.F_EVENT_IDX) | (1 << F_PROTOCOL) | (1 << 5) | (if writeback { 1 << 9 } else { 0 })
+    let agreed = offered & mine
+    if agreed & fc.virtio.F_VERSION_1 == 0 { fail lost("the other side does not support virtio 1") }
+    let config: Vec<u8> = []
+    if agreed & (1 << F_PROTOCOL) != 0 {
+        let more = std.bytes.load_u64_le(talk(sock, GET_PROTOCOL_FEATURES, [], [], 8)?, 0) & (1 << PROTOCOL_CONFIG)
+        let _ = talk(sock, SET_PROTOCOL_FEATURES, number(more), [], 0)?
+        if more != 0 { config = get_config(sock)? }
+    }
+    let kick = fc.sys.new_event()?
+    let call = fc.sys.new_event()?
+    // struct kvm_irqfd: the other process raises the interrupt by itself.
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    b.put32(0, call.to_u32())
+    b.put32(4, gsi)
+    let _ = fc.sys.ioctl(vm, fc.kvm.IRQFD, b.addr, "cannot connect an interrupt to an eventfd")?
+    let t = fc.virtio.Transport.new(2, agreed & (std.u64.MAX ^ (1 << F_PROTOCOL)), move config, 1)
+    t.outside = true
+    let v = Vhost { counts: fc.metrics.new(fc.metrics.VHOST_USER), t, id: id.clone(), sock, kick, call, agreed }
+    v.counts.set("init_time_us", (std.perf.now_ns() - start) / 1000)
+    v
+}
+
+pub fn Vhost.is_read_only(v: Vhost) -> bool { v.agreed & (1 << 5) != 0 }
+
+/// The driver is ready: gives the other process the guest's memory and the queue.
+pub fn Vhost.activate(mut v: Vhost, m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error, fc.mem.BadAddress } {
+    let start = std.perf.now_ns()
+    let .Some(fd) = m.memfd else { fail lost("guest memory is not shareable") }
+    v.started = true
+    let _ = talk(v.sock, SET_FEATURES, number(v.t.acked | (v.agreed & (1 << F_PROTOCOL))), [], 0)?
+    let table = state(m.regions.len().to_u32(), 0)
+    let fds: Vec<i32> = []
+    let offset: u64 = 0
+    for r in m.regions {
+        for n in [r.gpa, r.host.len, r.host.addr, offset] { table.push_u64_le(n) }
+        fds.push(fd)
+        offset += r.host.len
+    }
+    let _ = talk(v.sock, SET_MEM_TABLE, table, fds, 0)?
+    let q = v.t.queues[0]
+    let n = q.size.to_u64()
+    let _ = talk(v.sock, SET_VRING_NUM, state(0, q.size), [], 0)?
+    let _ = talk(v.sock, SET_VRING_BASE, state(0, m.window(q.avail, 6 + n * 2)?.load16(2).to_u32()), [], 0)?
+    let rings = state(0, 0)
+    for a in [m.window(q.desc, n * 16)?.addr, m.window(q.used, 6 + n * 8)?.addr, m.window(q.avail, 6 + n * 2)?.addr, 0] { rings.push_u64_le(a) }
+    let _ = talk(v.sock, SET_VRING_ADDR, rings, [], 0)?
+    let _ = talk(v.sock, SET_VRING_CALL, number(0), [v.call], 0)?
+    let _ = talk(v.sock, SET_VRING_KICK, number(0), [v.kick], 0)?
+    if v.agreed & (1 << F_PROTOCOL) != 0 { let _ = talk(v.sock, SET_VRING_ENABLE, state(0, 1), [], 0)? }
+    v.counts.set("activate_time_us", (std.perf.now_ns() - start) / 1000)
+}
+
+/// Reads the disk's configuration again; the caller interrupts the guest.
+pub fn Vhost.refresh(mut v: Vhost) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let start = std.perf.now_ns()
+    if !v.t.is_active() { fail lost("the device is not active") }
+    v.t.config = get_config(v.sock)?
+    v.t.mark_config()
+    v.counts.set("config_change_time_us", (std.perf.now_ns() - start) / 1000)
+}

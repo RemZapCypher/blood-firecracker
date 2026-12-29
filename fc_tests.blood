@@ -128,7 +128,7 @@ test "configuration puts the root drive first" {
         assert c.vcpus == 2
         assert c.drives[0].id == "r"
         assert c.drives[1].id == "data"
-        assert c.cmdline() == "a=b pci=off root=/dev/vda ro virtio_mmio.device=4K@0xc0001000:5 virtio_mmio.device=4K@0xc0002000:6"
+        assert c.cmdline(false) == "a=b pci=off root=/dev/vda ro virtio_mmio.device=4K@0xc0001000:5 virtio_mmio.device=4K@0xc0002000:6"
     } }
 }
 

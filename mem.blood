@@ -316,28 +316,9 @@ pub fn GuestMemory.hand_over(m: GuestMemory, path: str, first: Vec<i32>) needs {
         parts.push("{\"base_host_virt_addr\":${r.host.addr},\"size\":${r.host.len},\"offset\":$offset,\"page_size\":${m.page_size},\"page_size_kib\":${m.page_size}}")
         offset += r.host.len
     }
-    let buf = fc.sys.alloc(16384)?
     // The connection stays open for as long as this process lives.
     let sock = fc.sys.unix_connect(path)?
-    let text = "[${std.text.join(parts, ",")}]"
-    // A struct msghdr at 0, its iovec at 64, and an SCM_RIGHTS message at 96.
-    let len = text.len()
-    buf.put_bytes(4096, std.bytes.of_str(text))
-    buf.put64(0, 0)
-    buf.put64(8, 0)
-    buf.put64(16, buf.addr + 64)
-    buf.put64(24, 1)
-    buf.put64(32, buf.addr + 96)
-    let control = 16 + fds.len() * 4
-    buf.put64(40, (control + 7) / 8 * 8)
-    buf.put64(48, 0)
-    buf.put64(64, buf.addr + 4096)
-    buf.put64(72, len)
-    buf.put64(96, control)
-    buf.put32(104, 1)
-    buf.put32(108, 1)
-    for i in 0..fds.len() { buf.put32(112 + i * 4, fds[i].to_u32()) }
-    if (fc.sys.Sys.sendmsg(sock, buf.addr, 0x4000) ?? -1) != len.to_i64() {
+    if !fc.sys.send_with(sock, std.bytes.of_str("[${std.text.join(parts, ",")}]"), fds)? {
         fail fc.sys.Error { what: "cannot reach the memory backend at $path" }
     }
 }

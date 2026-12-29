@@ -285,6 +285,29 @@ pub fn unix_listen(path: str) -> i32 needs { Sys, std.Unsafe } fails { Error } {
     }
 }
 
+/// Sends `data` in one piece on a socket, with a copy of each descriptor in `fds`; answers whether
+/// all of it went.
+pub fn send_with(sock: i32, data: [u8], fds: [i32]) -> bool needs { Sys, std.Unsafe } fails { Error } {
+    let buf = alloc(4096 + data.len())?
+    defer { let _ = Sys.munmap(buf.addr, buf.len) ?? -1 }
+    // A struct msghdr at 0, its iovec at 64, and an SCM_RIGHTS message at 96.
+    buf.put_bytes(4096, data)
+    buf.put64(16, buf.addr + 64)
+    buf.put64(24, 1)
+    buf.put64(64, buf.addr + 4096)
+    buf.put64(72, data.len())
+    if fds.len() > 0 {
+        let control = 16 + fds.len() * 4
+        buf.put64(32, buf.addr + 96)
+        buf.put64(40, (control + 7) / 8 * 8)
+        buf.put64(96, control)
+        buf.put32(104, 1)
+        buf.put32(108, 1)
+        for i in 0..fds.len() { buf.put32(112 + i * 4, fds[i].to_u32()) }
+    }
+    (Sys.sendmsg(sock, buf.addr, 0x4000) ?? -1) == data.len().to_i64()
+}
+
 pub fn unix_connect(path: str) -> i32 needs { Sys, std.Unsafe } fails { Error } {
     let a = unix_address(path)?
     let fd = Sys.socket(1, 0x80801, 0) ?? -1

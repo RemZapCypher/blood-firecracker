@@ -9,6 +9,7 @@ pub const GET_SUPPORTED_CPUID: u64 = 0xC008AE05
 pub const CREATE_VCPU: u64 = 0xAE41
 pub const SET_USER_MEMORY_REGION: u64 = 0x4020AE46
 pub const SET_TSS_ADDR: u64 = 0xAE47
+pub const IRQFD: u64 = 0x4020AE76
 pub const CREATE_IRQCHIP: u64 = 0xAE60
 pub const IRQ_LINE: u64 = 0x4008AE61
 pub const CREATE_PIT2: u64 = 0x4040AE77

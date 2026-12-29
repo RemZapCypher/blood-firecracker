@@ -20,7 +20,7 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
   reporting), pmem, memory hotplug (virtio-mem), and entropy
 - The metadata service (MMDS), versions 1 and 2
 - Block devices with several queues, discard, block size and topology, read-only VMDK images (flat ones),
-  and the synchronous or the io_uring engine
+  and the synchronous or the io_uring engine; or served by another process over vhost-user
 - Rate limiters on block, network, pmem and entropy
 - The API over a Unix socket: configuration, `InstanceStart`, pause and resume, `SendCtrlAltDel`, and
   updates to drives, network interfaces, pmem devices, hotplug memory and the balloon
@@ -35,7 +35,7 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 
 ## Not ported yet
 
-PCI and device hotplug, gdb, vhost-user block devices, and aarch64. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
+PCI and device hotplug, gdb, and aarch64. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
 
 ## Build and run
 

@@ -15,6 +15,8 @@ pub struct Drive { id: str, path: str, root: bool, read_only: bool, partuuid: Op
     async_io: bool = false, vmdk: bool = false, discard: bool = false, queues: u64 = 1, queues_given: bool = false,
     /// The logical block size and topology asked for; otherwise the host's.
     shape: Option<fc.block.Shape> = .None,
+    /// The socket of the vhost-user process that serves this drive instead of `path`.
+    socket: Option<str> = .None,
 }
 pub struct Iface { id: str, tap: str, mac: Option<str>, mtu: Option<u64>, rx: Rates, tx: Rates }
 pub struct VsockConfig { cid: u64, path: str }
@@ -359,10 +361,13 @@ pub fn Rates.limiter(r: Rates) -> fc.limiter.Limiter {
 }
 
 pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
-    known(j, ["drive_id", "path_on_host", "is_root_device", "is_read_only", "partuuid", "cache_type", "rate_limiter", "io_engine", "image_format", "discard", "num_queues", "blk_size", "topology"])?
+    known(j, ["drive_id", "path_on_host", "is_root_device", "is_read_only", "partuuid", "cache_type", "rate_limiter", "io_engine", "image_format", "discard", "num_queues", "blk_size", "topology", "socket"])?
+    if j.opt_str("socket")? is .Some(_) {
+        known(j, ["drive_id", "is_root_device", "partuuid", "cache_type", "socket"]) ?? { fail invalid("Drive config error: a vhost-user drive takes no fields but drive_id, is_root_device, partuuid, cache_type and socket") }
+    }
     let d = Drive {
         id: j.field("drive_id")?.as_str()?,
-        path: j.field("path_on_host")?.as_str()?,
+        path: if j.opt_str("socket")? is .Some(_) { "" } else { j.field("path_on_host")?.as_str()? }, socket: j.opt_str("socket")?,
         root: j.field("is_root_device")?.as_bool()?,
         read_only: j.bool_or("is_read_only", false)?,
         partuuid: j.opt_str("partuuid")?,
@@ -408,6 +413,11 @@ pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
     }
     // The root drive goes first, so that the guest calls it vda.
     if root { while at > 0 { c.drives.swap(at, at - 1); at -= 1 } }
+}
+
+pub fn Config.has_vhost(c: Config) -> bool {
+    for d in c.drives { if d.socket is .Some(_) { return true } }
+    false
 }
 
 fn Config.check_queues(c: Config, d: Drive) fails { fc.sys.Error } {
@@ -527,12 +537,12 @@ pub fn Config.memory_ranges(c: Config) -> Vec<fc.layout.Range> {
 pub fn Config.hot_slot(c: Config) -> u64 { if c.hotplug is .Some(h) { h.slot_mib << 20 } else { 0 } }
 
 /// The full kernel command line.
-pub fn Config.cmdline(c: Config) -> str {
+pub fn Config.cmdline(c: Config, root_read_only: bool) -> str {
     let out = c.boot_args.clone() ?? DEFAULT_CMDLINE.clone()
     out.push(" pci=off")
     for d in c.drives {
         if d.root {
-            let mode = if d.read_only { "ro" } else { "rw" }
+            let mode = if d.read_only || root_read_only { "ro" } else { "rw" }
             match d.partuuid {
                 .Some(p) => out.push(" root=PARTUUID=$p $mode"),
                 .None => out.push(" root=/dev/vda $mode"),
@@ -604,6 +614,10 @@ pub fn Config.json(c: Config) -> str {
     for i in 0..c.drives.len() {
         let d = c.drives[i]
         if i > 0 { out.push(",") }
+        if d.socket is .Some(path) {
+            out.push("{\"drive_id\":${quote(d.id)},\"socket\":${quote(path)},\"is_root_device\":${d.root},\"partuuid\":${opt(d.partuuid)},\"cache_type\":${quote(d.cache)}}")
+            continue
+        }
         out.push("{\"drive_id\":${quote(d.id)},\"path_on_host\":${quote(d.path)},\"is_root_device\":${d.root},\"is_read_only\":${d.read_only},\"partuuid\":${opt(d.partuuid)},\"cache_type\":${quote(d.cache)},\"io_engine\":\"${if d.async_io { "Async" } else { "Sync" }}\",\"image_format\":\"${if d.vmdk { "Vmdk" } else { "Raw" }}\",\"discard\":${d.discard}")
         if d.queues_given { out.push(",\"num_queues\":${d.queues}") }
         if d.shape is .Some(s) {

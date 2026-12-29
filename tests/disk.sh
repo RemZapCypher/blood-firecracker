@@ -31,7 +31,7 @@ start() { # MACHINE: configures and starts it, and waits for the shell
 drive() { api PUT "/drives/$1" "{\"drive_id\":\"$1\",\"path_on_host\":\"$2\",\"is_root_device\":false$3}"; }
 start() { # starts what is configured plus an Ubuntu root drive, and waits for the shell
     api PUT /boot-source "{\"kernel_image_path\":\"$G/vmlinux-$K\",\"boot_args\":\"console=ttyS0 reboot=k panic=1 quiet\"}" > /dev/null
-    api PUT /drives/root "{\"drive_id\":\"root\",\"path_on_host\":\"$G/ubuntu-24.04.squashfs\",\"is_root_device\":true,\"is_read_only\":true}" > /dev/null
+    api PUT /drives/root "${ROOT:-{\"drive_id\":\"root\",\"path_on_host\":\"$G/ubuntu-24.04.squashfs\",\"is_root_device\":true,\"is_read_only\":true\}}" > /dev/null
     api PUT /actions '{"action_type":"InstanceStart"}'
     for _ in $(seq 200); do grep -aq 'root@ubuntu' "$D/log" && break; sleep 0.1; done; sleep 0.3
 }
@@ -104,7 +104,29 @@ vmdk() {
     vmm vmdk-bad; drive v "$T/v/outside.vmdk" ',"image_format":"Vmdk","is_read_only":true' > /dev/null
     is "vmdk: files elsewhere are refused" "$(start 2>&1)" '*directory of the descriptor*400'
 }
-for part in async discard vmdk; do ($part; exit $FAILED) > "$T/out-$part" 2>&1 & P="${P:-} $!"; done
+vhost() {
+    if ! command -v qemu-storage-daemon > /dev/null; then echo "skip vhost: no qemu-storage-daemon"; return; fi
+    head -c 32M /dev/urandom > "$T/h"
+    serve() { # NAME FILE WRITABLE
+        qemu-storage-daemon --blockdev driver=file,node-name=f,filename="$2",read-only=$([ $3 = on ] && echo off || echo on),locking=off \
+            --export type=vhost-user-blk,id=e,addr.type=unix,addr.path="$T/$1.sock",node-name=f,writable=$3 & echo $! >> "$D/pids"
+        for _ in $(seq 50); do [ -S "$T/$1.sock" ] && break; sleep 0.05; done
+    }
+    vmm vhost; serve root "$G/ubuntu-24.04.squashfs" off; serve data "$T/h" on
+    metrics; api PUT /machine-config '{"vcpu_count":2,"mem_size_mib":512}' > /dev/null
+    is "vhost: other fields are refused" "$(api PUT /drives/h "{\"drive_id\":\"h\",\"socket\":\"$T/data.sock\",\"is_root_device\":false,\"is_read_only\":true}")" '*400'
+    is "vhost: data drive" "$(api PUT /drives/h "{\"drive_id\":\"h\",\"socket\":\"$T/data.sock\",\"is_root_device\":false,\"cache_type\":\"Writeback\"}")" 204
+    ROOT="{\"drive_id\":\"root\",\"socket\":\"$T/root.sock\",\"is_root_device\":true}"
+    is "vhost: start with both drives served elsewhere" "$(start)" 204
+    is "vhost: root is read-only" "$(run 'cat /sys/block/vda/ro')" 1
+    is "vhost: read" "$(run 'dd if=/dev/vdb bs=1M iflag=direct 2>/dev/null | sha256sum | cut -d" " -f1')" "$(sum "$T/h")"
+    is "vhost: write" "$(run 'head -c 8M /dev/urandom > /tmp/w; dd if=/tmp/w of=/dev/vdb bs=256k oflag=direct conv=fsync 2>/dev/null; sha256sum < /tmp/w | cut -d" " -f1')" "$(head -c 8M "$T/h" | sha256sum | cut -d' ' -f1)"
+    is "vhost: read the configuration again" "$(api PATCH /drives/h '{"drive_id":"h"}')" 204
+    is "vhost: guest lives on" "$(run 'blockdev --getsize64 /dev/vdb')" 33554432
+    is "vhost: timed" "$(($(count vhost_user_block_h activate_time_us) > 0))" 1
+    is "vhost: a snapshot is refused" "$(save)" '*vhost-user*400'
+}
+for part in async discard vmdk vhost; do ($part; exit $FAILED) > "$T/out-$part" 2>&1 & P="${P:-} $!"; done
 for p in $P; do wait $p || FAILED=1; done
 cat "$T"/out-*
 [ $FAILED = 0 ] || for f in "$T"/*/log; do echo "--- $f"; grep -av '^\[ ' "$f" | tail -8; done

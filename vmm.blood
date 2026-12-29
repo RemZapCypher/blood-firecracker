@@ -4,7 +4,7 @@ namespace fc.vmm
 pub const VERSION: str = "1.17.0-dev"
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Block, Net, Balloon, Vsock, Entropy, Pmem, Mem }
+pub enum Kind { Block, Net, Balloon, Vsock, Entropy, Pmem, Mem, Vhost }
 
 /// Where a virtio-mmio slot's device lives: a kind, and an index into that kind's list.
 @derive(Copy)
@@ -16,7 +16,7 @@ pub struct Devices {
     slots: Vec<Slot>,
     blocks: Vec<fc.block.Block>, nets: Vec<fc.net.Net>, balloons: Vec<fc.misc.Balloon>,
     vsocks: Vec<fc.vsock.Vsock>, rngs: Vec<fc.misc.Rng>,
-    pmems: Vec<fc.pmem.Pmem>, mems: Vec<fc.hotplug.Mem>,
+    pmems: Vec<fc.pmem.Pmem>, mems: Vec<fc.hotplug.Mem>, vhosts: Vec<fc.vhost.Vhost>,
     store: fc.mmds.Store,
     counts: fc.metrics.Counters,
     /// Where the serial port's output goes, and how fast it may.
@@ -99,11 +99,17 @@ fn new_store(c: fc.config.Config) -> fc.mmds.Store needs { fc.sys.Sys, std.Unsaf
 pub fn new_devices(c: fc.config.Config, vm: i32) -> Devices needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let d = Devices {
         uart: fc.serial.Uart.new(), keyboard: fc.serial.Keyboard.new(),
-        slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [], pmems: [], mems: [], store: new_store(c)?,
+        slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [], pmems: [], mems: [], vhosts: [], store: new_store(c)?,
         counts: fc.metrics.new(fc.metrics.UART), out_fd: c.serial_fd,
         out_rate: fc.limiter.Bucket.new(c.serial_rate.size, c.serial_rate.burst, c.serial_rate.refill_ms),
     }
     for x in c.drives {
+        if x.socket is .Some(path) {
+            let v = fc.vhost.open(vm, fc.layout.GSI_LEGACY_START + d.slots.len().to_u32(), x.id, path, x.cache == "Writeback")?
+            d.slots.push(Slot { kind: .Vhost, index: d.vhosts.len() })
+            d.vhosts.push(move v)
+            continue
+        }
         d.slots.push(Slot { kind: .Block, index: d.blocks.len() })
         d.blocks.push(fc.block.open(x)?)
     }
@@ -146,7 +152,7 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
     let template = c.template(offered)?
     let cpuid = fc.cpuid.templated(offered, template)?
     let vm = setup_vm(kvm, template.caps)?
-    let m = fc.mem.GuestMemory.allocate(c.memory_ranges(), c.hot_slot(), c.track_dirty, c.huge_pages, c.mem_backend is .Some(_))?
+    let m = fc.mem.GuestMemory.allocate(c.memory_ranges(), c.hot_slot(), c.track_dirty, c.huge_pages, c.mem_backend is .Some(_) || c.has_vhost())?
     m.attach(vm, [])?
 
     let kernel = fc.loader.load(m, c.kernel)?
@@ -159,7 +165,7 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
             addr: fc.layout.MMIO_DEVICES_START + i * fc.layout.MMIO_LEN, gsi: fc.layout.GSI_LEGACY_START + i.to_u32(),
         })
     }
-    fc.boot.write(m, kernel, fc.boot.memory_map(fc.layout.memory_regions(c.mem_mib << 20)), c.cmdline(), initrd)?
+    fc.boot.write(m, kernel, fc.boot.memory_map(fc.layout.memory_regions(c.mem_mib << 20)), c.cmdline(devices.vhosts.len() > 0 && devices.slots[0].kind == .Vhost && devices.vhosts[0].is_read_only()), initrd)?
     try { fc.tables.write(m, c.vcpus.to_u8(), slots)? } catch {
         fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small for the firmware tables" },
     }
@@ -432,6 +438,7 @@ fn Devices.read(d: Devices, s: Slot, offset: u64, size: u64) -> u64 {
         .Entropy => d.rngs[s.index].t.read(offset, size),
         .Pmem => d.pmems[s.index].t.read(offset, size),
         .Mem => d.mems[s.index].t.read(offset, size),
+        .Vhost => d.vhosts[s.index].t.read(offset, size),
     }
 }
 
@@ -446,6 +453,7 @@ fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, si
         .Entropy => d.rngs[i].t.write(m, offset, size, v),
         .Pmem => d.pmems[i].t.write(m, offset, size, v),
         .Mem => d.mems[i].t.write(m, offset, size, v),
+        .Vhost => d.vhosts[i].t.write(m, offset, size, v),
     }
     match event {
         .Nothing | .ConfigWritten => false,
@@ -454,6 +462,8 @@ fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, si
             d.wake = true
             if s.kind == .Vsock { d.vsocks[i].reset() }
             if s.kind == .Block { d.blocks[i].reset() }
+            // The other process would go on using the queue: refuse to start again.
+            if s.kind == .Vhost && d.vhosts[i].started { d.vhosts[i].t.status = fc.virtio.FAILED }
             if s.kind == .Balloon { d.balloons[i].reset() }
             if s.kind == .Net { d.nets[i].starved = false }
             false
@@ -461,6 +471,11 @@ fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, si
         .Activate => {
             d.wake = true
             if s.kind == .Net { d.nets[i].activate() }
+            if s.kind == .Vhost {
+                try { d.vhosts[i].activate(m)? } catch {
+                    fc.sys.Error { .. } | fc.mem.BadAddress { .. } => { d.vhosts[i].t.break_down(); d.vhosts[i].counts.bump("activate_fails"); return true },
+                }
+            }
             // A driver may queue work before it goes live, as Linux's balloon does with its first
             // statistics buffer; that notification was ignored, so look at every queue now.
             let irq = false
@@ -520,6 +535,7 @@ pub fn Devices.notify(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, q: u64, no
             irq
         },
         .Mem => d.mems[i].process(m),
+        .Vhost => { fc.sys.signal_event(d.vhosts[i].kick); false },
     }
 }
 
@@ -532,6 +548,7 @@ fn Devices.transport(d: Devices, s: Slot) -> view fc.virtio.Transport {
         .Entropy => d.rngs[s.index].t,
         .Pmem => d.pmems[s.index].t,
         .Mem => d.mems[s.index].t,
+        .Vhost => d.vhosts[s.index].t,
     }
 }
 

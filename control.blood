@@ -335,18 +335,25 @@ fn update_pmem(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: s
 fn update_drive(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
     for i in 0..c.drives.len() {
         if c.drives[i].id != id { continue }
+        let at = vm.devices.with { mut d => d.slots[i].index }
+        if c.drives[i].socket is .Some(_) {
+            fc.config.known(j, ["drive_id"]) ?? { fail fc.sys.Error { what: "Unable to patch the block device: a vhost-user device takes no fields but drive_id" } }
+            vm.devices.with { mut d => d.vhosts[at].refresh()? }
+            vm.interrupt(i)
+            return
+        }
         let rates = fc.config.read_rates(j.opt_field("rate_limiter")?, c.drives[i].rates)?
         if j.opt_str("path_on_host")? is .Some(path) {
             if c.drives[i].vmdk { fail fc.sys.Error { what: "Unable to patch the block device: a VMDK image cannot be replaced" } }
             let (fd, sectors) = fc.block.open_file(path, c.drives[i].read_only)?
             let m = vm.mem
-            vm.devices.with { mut d => d.blocks[i].adopt(m, fd, sectors)? }
+            vm.devices.with { mut d => d.blocks[at].adopt(m, fd, sectors)? }
             c.drives[i].path = path
             vm.interrupt(i)
         }
         if j.opt_field("rate_limiter")? is .Some(_) {
             c.drives[i].rates = rates
-            vm.devices.with { mut d => d.blocks[i].limiter = rates.limiter() }
+            vm.devices.with { mut d => d.blocks[at].limiter = rates.limiter() }
             serve(vm, i, 0)
         }
         return
@@ -514,7 +521,7 @@ fn serve_devices(mut d: fc.vmm.Devices, p: fc.sys.PollSet, ready: Vec<u64>, m: f
             .Vsock => d.vsocks[i].poll(p, m, now),
             .Entropy => d.rngs[i].limiter.blocked && d.rngs[i].process(m, now),
             .Pmem => d.pmems[i].limiter.blocked && d.pmems[i].process(m, now),
-            .Mem => false,
+            .Mem | .Vhost => false,
         }
         if irq { out.push(n) }
     }
