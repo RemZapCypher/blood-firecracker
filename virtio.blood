@@ -14,6 +14,7 @@ const FEATURES_OK: u32 = 8
 const NEEDS_RESET: u32 = 64
 const FAILED: u32 = 128
 
+pub const F_EVENT_IDX: u64 = 29
 pub const F_VERSION_1: u64 = 4294967296
 
 @derive(Copy)
@@ -21,6 +22,9 @@ pub struct Queue {
     size: u32 = 0, ready: bool = false,
     desc: u64 = 0, avail: u64 = 0, used: u64 = 0,
     next_avail: u16 = 0, next_used: u16 = 0,
+    /// Both sides say which ring entry they want to hear about next (EVENT_IDX), and the used index
+    /// the driver last heard of.
+    events: bool = false, told: u16 = 0,
 }
 
 /// One buffer of a request. The device writes to `write` segments and reads the others.
@@ -54,10 +58,16 @@ fn window(m: fc.mem.GuestMemory, gpa: u64, len: u64) -> fc.sys.Raw needs { std.U
 /// Takes the next request, if there is one.
 pub fn Queue.pop(mut q: Queue, m: fc.mem.GuestMemory) -> Option<Chain> needs { std.Unsafe } fails { BrokenQueue } {
     let n = q.size.to_u64()
-    if n == 0 { return .None }
+    if n == 0 || !q.ready { return .None }
     let avail = window(m, q.avail, 6 + n * 2)?
     let pending = avail.load16(2).wrapping_sub(q.next_avail).to_u64()
-    if pending == 0 { return .None }
+    if pending == 0 {
+        if !q.events { return .None }
+        // Ask to hear of the next request, then look again: it may have come in between.
+        window(m, q.used, 6 + n * 8)?.store16(4 + n * 8, q.next_avail)
+        pending = avail.load16(2).wrapping_sub(q.next_avail).to_u64()
+        if pending == 0 { return .None }
+    }
     if pending > n { fail BrokenQueue {} }
     let head = avail.get16(4 + (q.next_avail.to_u64() % n) * 2)
     q.next_avail = q.next_avail.wrapping_add(1)
@@ -93,6 +103,18 @@ pub fn Queue.push_used(mut q: Queue, m: fc.mem.GuestMemory, head: u16, written: 
     used.put32(slot + 4, written)
     q.next_used = q.next_used.wrapping_add(1)
     used.store16(2, q.next_used)
+}
+
+/// Whether the driver wants an interrupt for what `push_used` returned since it last had one.
+fn Queue.wants_interrupt(mut q: Queue, m: fc.mem.GuestMemory) -> bool needs { std.Unsafe } {
+    let new = q.next_used
+    let old = q.told
+    q.told = new
+    if new == old { return false }
+    if !q.events { return true }
+    let n = q.size.to_u64()
+    let avail = window(m, q.avail, 6 + n * 2) ?? { return true }
+    new.wrapping_sub(avail.load16(4 + n * 2)).wrapping_sub(1) < new.wrapping_sub(old)
 }
 
 /// The host windows of a chain's segments, or none if any lies outside guest memory.
@@ -138,6 +160,18 @@ pub fn Transport.has(t: Transport, feature: u64) -> bool { t.acked & (1 << featu
 
 /// Records that buffers were used; the caller then raises the interrupt line.
 pub fn Transport.mark_used(mut t: Transport) { t.irq_status |= 1 }
+
+/// Like `mark_used`, for a device that offers EVENT_IDX; answers whether to raise the line at all.
+pub fn Transport.finish(mut t: Transport, m: fc.mem.GuestMemory) -> bool needs { std.Unsafe } {
+    let due = false
+    for i in 0..t.queues.len() {
+        let q = t.queues[i]
+        if q.wants_interrupt(m) { due = true }
+        t.queues[i] = q
+    }
+    if due { t.mark_used() }
+    due
+}
 
 /// Records a config change; the caller then raises the interrupt line.
 pub fn Transport.mark_config(mut t: Transport) { t.irq_status |= 2; t.generation = t.generation.wrapping_add(1) }
@@ -243,8 +277,11 @@ fn Transport.set_status(mut t: Transport, m: fc.mem.GuestMemory, v: u32) -> Even
     if v != next { return .Nothing }
     t.status = v
     if v & DRIVER_OK == 0 { return .Nothing }
-    for q in t.queues {
-        if !q.is_valid(m) { t.break_down(); return .Interrupt }
+    // A driver may leave some of several queues alone.
+    if !t.queues[0].ready { t.break_down(); return .Interrupt }
+    for i in 0..t.queues.len() {
+        if t.queues[i].ready && !t.queues[i].is_valid(m) { t.break_down(); return .Interrupt }
+        t.queues[i].events = t.has(F_EVENT_IDX)
     }
     .Activate
 }
@@ -275,9 +312,10 @@ pub fn Transport.restore(mut t: Transport, mut r: fc.state.Reader, m: fc.mem.Gue
     for i in 0..t.queues.len() {
         let q = Queue {
             size: r.u32()?, ready: r.flag()?, next_avail: r.u32()?.to_u16(), next_used: r.u32()?.to_u16(),
-            desc: r.u64()?, avail: r.u64()?, used: r.u64()?,
+            desc: r.u64()?, avail: r.u64()?, used: r.u64()?, events: t.has(F_EVENT_IDX),
         }
-        if t.is_active() && !q.is_valid(m) { fail fc.sys.Error { what: "invalid snapshot: a device queue is outside guest memory" } }
+        q.told = q.next_used
+        if t.is_active() && (q.ready || i == 0) && !q.is_valid(m) { fail fc.sys.Error { what: "invalid snapshot: a device queue is outside guest memory" } }
         t.queues[i] = q
     }
 }

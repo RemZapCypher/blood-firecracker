@@ -1,0 +1,129 @@
+/// A small io_uring for one file, from `io_uring/`. The ring may only read, write and sync the file
+/// it was made for.
+namespace fc.uring
+
+pub const SLOTS: u64 = 128
+pub const READV: u8 = 1
+pub const WRITEV: u8 = 2
+pub const FSYNC: u8 = 3
+
+const SETUP: i64 = 425
+const ENTER: i64 = 426
+const REGISTER: i64 = 427
+const FIXED_FILE: u8 = 1
+/// Buffers of one request.
+const MAX_IOV: u64 = 128
+
+@derive(Copy)
+pub struct Ring {
+    fd: i32,
+    /// Tells of completions.
+    event: i32,
+    sq: fc.sys.Raw, cq: fc.sys.Raw, entries: fc.sys.Raw, iov: fc.sys.Raw,
+    sq_tail: u64, sq_mask: u32, sq_array: u64,
+    cq_head: u64, cq_tail: u64, cq_mask: u32, cqes: u64,
+    queued: u32 = 0,
+}
+
+fn map(fd: i32, len: u64, offset: i64) -> fc.sys.Raw needs { fc.sys.Sys } fails { fc.sys.Error } {
+    // MAP_SHARED | MAP_POPULATE
+    let addr = fc.sys.Sys.mmap(0, len, fc.sys.PROT_RW, 0x8001, fd, offset)
+    if addr == std.u64.MAX { fail fc.sys.Error { what: "cannot map an io_uring" } }
+    fc.sys.Raw { addr, len }
+}
+
+fn register(fd: i32, op: u64, arg: u64, n: u64) needs { fc.sys.Sys } fails { fc.sys.Error } {
+    if (fc.sys.Sys.syscall(REGISTER, fd.to_u64(), op, arg, n, 0) ?? -1) < 0 { fail fc.sys.Error { what: "cannot set up an io_uring (step $op)" } }
+}
+
+/// Makes a ring for `file`.
+pub fn open(file: i32) -> Ring needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    // struct io_uring_params: the ring starts disabled, to be restricted first.
+    b.put32(8, 64)
+    let fd = (fc.sys.Sys.syscall(SETUP, SLOTS, b.addr, 0, 0, 0) ?? -1).to_i32()
+    if fd < 0 { fail fc.sys.Error { what: "cannot create an io_uring" } }
+    // IORING_FEAT_NODROP and IORING_FEAT_SUBMIT_STABLE
+    if b.get32(20) & 6 != 6 { fail fc.sys.Error { what: "the host's io_uring is too old" } }
+    let sqes = b.get32(0).to_u64()
+    let sq = map(fd, b.get32(64).to_u64() + sqes * 4, 0)?
+    let cq = map(fd, b.get32(100).to_u64() + b.get32(4).to_u64() * 16, 0x8000000)?
+    let entries = map(fd, sqes * 64, 0x10000000)?
+    let r = Ring {
+        fd, event: fc.sys.new_event()?, sq, cq, entries, iov: fc.sys.alloc(SLOTS * MAX_IOV * 16)?,
+        sq_tail: b.get32(44).to_u64(), sq_mask: sq.get32(b.get32(48).to_u64()), sq_array: b.get32(64).to_u64(),
+        cq_head: b.get32(80).to_u64(), cq_tail: b.get32(84).to_u64(), cq_mask: cq.get32(b.get32(88).to_u64()), cqes: b.get32(100).to_u64(),
+    }
+    b.put32(0, r.event.to_u32())
+    register(fd, 4, b.addr, 1)?
+    // struct io_uring_restriction: three operations, and only on the registered file.
+    let rules = b.sub(256, 64)
+    let i: u64 = 0
+    for op in [READV, WRITEV, FSYNC] { rules.put16(i * 16, 1); rules.put8(i * 16 + 2, op); i += 1 }
+    rules.put16(48, 3)
+    rules.put8(50, FIXED_FILE)
+    register(fd, 11, rules.addr, 4)?
+    b.put32(0, file.to_u32())
+    register(fd, 2, b.addr, 1)?
+    register(fd, 12, 0, 0)?
+    r
+}
+
+pub fn Ring.close(r: Ring) needs { fc.sys.Sys } {
+    for m in [r.sq, r.cq, r.entries, r.iov] { let _ = fc.sys.Sys.munmap(m.addr, m.len) ?? -1 }
+    let _ = fc.sys.Sys.close(r.fd) ?? -1
+    let _ = fc.sys.Sys.close(r.event) ?? -1
+}
+
+/// Queues an operation on `data` at `offset` of the file. A slot holds one at a time.
+pub fn Ring.push(mut r: Ring, slot: u64, op: u8, data: [fc.sys.Raw], offset: u64) needs { std.Unsafe } {
+    let list = r.iov.sub(slot * MAX_IOV * 16, MAX_IOV * 16)
+    for i in 0..data.len() { list.put64(i * 16, data[i].addr); list.put64(i * 16 + 8, data[i].len) }
+    let tail = r.sq.load32(r.sq_tail)
+    let index = tail & r.sq_mask
+    let e = r.entries.sub(index.to_u64() * 64, 64)
+    for i in 0..8 { e.put64(i * 8, 0) }
+    e.put8(0, op)
+    e.put8(1, FIXED_FILE)
+    if op != FSYNC {
+        e.put64(8, offset)
+        e.put64(16, list.addr)
+        e.put32(24, data.len().to_u32())
+    }
+    e.put64(32, slot)
+    r.sq.put32(r.sq_array + index.to_u64() * 4, index)
+    r.sq.store32(r.sq_tail, tail.wrapping_add(1))
+    r.queued += 1
+}
+
+/// Gives the kernel what `push` queued.
+pub fn Ring.submit(mut r: Ring) needs { fc.sys.Sys } {
+    while r.queued > 0 {
+        try {
+            let n = fc.sys.Sys.syscall(ENTER, r.fd.to_u64(), r.queued.to_u64(), 0, 0, 0)?
+            if n <= 0 { return }
+            r.queued -= n.to_u32()
+        } catch { std.os.Errno { code } => { if code != std.os.EINTR { return } } }
+    }
+}
+
+/// Waits until `n` completions are there.
+pub fn Ring.wait(r: Ring, n: u64) needs { fc.sys.Sys, std.Unsafe } {
+    while r.cq.load32(r.cq_tail).wrapping_sub(r.cq.load32(r.cq_head)).to_u64() < n {
+        // IORING_ENTER_GETEVENTS
+        try { let _ = fc.sys.Sys.syscall(ENTER, r.fd.to_u64(), r.queued.to_u64(), n, 1, 0)? } catch {
+            std.os.Errno { code } => { if code != std.os.EINTR { return } },
+        }
+    }
+}
+
+/// The next finished operation: its slot, and its result or a negative error.
+pub fn Ring.pop(r: Ring) -> Option<(u64, i32)> needs { std.Unsafe } {
+    let head = r.cq.load32(r.cq_head)
+    if head == r.cq.load32(r.cq_tail) { return .None }
+    let at = r.cqes + (head & r.cq_mask).to_u64() * 16
+    let done = (r.cq.get64(at), r.cq.get32(at + 8).to_i32())
+    r.cq.store32(r.cq_head, head.wrapping_add(1))
+    .Some(done)
+}

@@ -11,7 +11,11 @@ pub struct Rate { size: u64 = 0, burst: u64 = 0, refill_ms: u64 = 0 }
 @derive(Copy, Eq, Show)
 pub struct Rates { bandwidth: Rate = Rate {}, ops: Rate = Rate {} }
 
-pub struct Drive { id: str, path: str, root: bool, read_only: bool, partuuid: Option<str>, cache: str, rates: Rates }
+pub struct Drive { id: str, path: str, root: bool, read_only: bool, partuuid: Option<str>, cache: str, rates: Rates,
+    async_io: bool = false, vmdk: bool = false, discard: bool = false, queues: u64 = 1, queues_given: bool = false,
+    /// The logical block size and topology asked for; otherwise the host's.
+    shape: Option<fc.block.Shape> = .None,
+}
 pub struct Iface { id: str, tap: str, mac: Option<str>, mtu: Option<u64>, rx: Rates, tx: Rates }
 pub struct VsockConfig { cid: u64, path: str }
 pub struct BalloonConfig { amount_mib: u64, deflate_on_oom: bool, interval_s: u64, hinting: bool = false, reporting: bool = false }
@@ -288,6 +292,9 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
     if c.balloon is .Some(b) {
         if b.amount_mib > mem { fail invalid("Machine config error: The memory size (MiB) is smaller than the previously set balloon device target size.") }
     }
+    for d in c.drives {
+        if d.queues_given && d.queues > vcpus { fail invalid("Machine config error: Invalid queue count ${d.queues} for device ${d.id}; cannot exceed the configured vCPU count $vcpus.") }
+    }
     c.vcpus = vcpus
     c.mem_mib = mem
     c.smt = smt
@@ -352,7 +359,7 @@ pub fn Rates.limiter(r: Rates) -> fc.limiter.Limiter {
 }
 
 pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
-    known(j, ["drive_id", "path_on_host", "is_root_device", "is_read_only", "partuuid", "cache_type", "rate_limiter", "io_engine"])?
+    known(j, ["drive_id", "path_on_host", "is_root_device", "is_read_only", "partuuid", "cache_type", "rate_limiter", "io_engine", "image_format", "discard", "num_queues", "blk_size", "topology"])?
     let d = Drive {
         id: j.field("drive_id")?.as_str()?,
         path: j.field("path_on_host")?.as_str()?,
@@ -365,7 +372,30 @@ pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
     if !is_id(d.id) { fail invalid("invalid drive id ${d.id}") }
     if d.root { for p in c.pmems { if p.root { fail invalid("Drive config error: A root pmem device already exists!") } } }
     if d.cache != "Unsafe" && d.cache != "Writeback" { fail invalid("cache_type must be Unsafe or Writeback") }
-    if j.str_or("io_engine", "Sync")? != "Sync" { fail invalid("io_engine Async is not supported yet") }
+    let engine = j.str_or("io_engine", "Sync")?
+    let format = j.str_or("image_format", "Raw")?
+    if engine != "Sync" && engine != "Async" { fail invalid("io_engine must be Sync or Async") }
+    if format != "Raw" && format != "Vmdk" { fail invalid("image_format must be Raw or Vmdk") }
+    d.async_io = engine == "Async"
+    d.vmdk = format == "Vmdk"
+    d.discard = j.bool_or("discard", false)?
+    d.queues_given = j.opt_field("num_queues")? is .Some(_)
+    d.queues = j.u64_or("num_queues", 1)?
+    if d.queues == 0 { fail invalid("num_queues must not be 0") }
+    if d.queues_given { c.check_queues(d)? }
+    if d.vmdk && !d.read_only { fail invalid("Unable to create the virtio block device: VMDK backend requires is_read_only=true.") }
+    if d.vmdk && d.async_io { fail invalid("Unable to create the virtio block device: VMDK backend does not support the async file engine.") }
+    if d.discard && d.read_only { fail invalid("Unable to create the virtio block device: discard needs a writable drive") }
+    if d.discard && d.async_io { fail invalid("Unable to create the virtio block device: discard is not supported by the async file engine") }
+    let block = j.u64_or("blk_size", 512)?
+    if block < 512 || block > 65536 || block.popcount() != 1 { fail invalid("blk_size must be a power of 2 from 512 to 65536") }
+    if j.opt_field("topology")? is .Some(t) {
+        known(t, ["physical_block_exp", "alignment_offset", "min_io_size", "opt_io_size"])?
+        d.shape = .Some(fc.block.Shape {
+            block: block.to_u32(), exponent: t.field("physical_block_exp")?.as_u64()?.to_u8(), offset: t.field("alignment_offset")?.as_u64()?.to_u8(),
+            min_io: t.field("min_io_size")?.as_u64()?.to_u16(), opt_io: t.field("opt_io_size")?.as_u64()?.to_u32(),
+        })
+    } else if j.opt_field("blk_size")? is .Some(_) { d.shape = .Some(fc.block.Shape { block: block.to_u32() }) }
     let at = c.drives.len()
     for i in 0..c.drives.len() {
         if c.drives[i].id == d.id { at = i }
@@ -378,6 +408,10 @@ pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
     }
     // The root drive goes first, so that the guest calls it vda.
     if root { while at > 0 { c.drives.swap(at, at - 1); at -= 1 } }
+}
+
+fn Config.check_queues(c: Config, d: Drive) fails { fc.sys.Error } {
+    if d.queues > c.vcpus { fail invalid("Invalid queue count ${d.queues} for device ${d.id}; cannot exceed the configured vCPU count ${c.vcpus}.") }
 }
 
 pub fn Config.device_count(c: Config) -> u64 {
@@ -570,7 +604,12 @@ pub fn Config.json(c: Config) -> str {
     for i in 0..c.drives.len() {
         let d = c.drives[i]
         if i > 0 { out.push(",") }
-        out.push("{\"drive_id\":${quote(d.id)},\"path_on_host\":${quote(d.path)},\"is_root_device\":${d.root},\"is_read_only\":${d.read_only},\"partuuid\":${opt(d.partuuid)},\"cache_type\":${quote(d.cache)},\"io_engine\":\"Sync\",\"rate_limiter\":${d.rates.json()}}")
+        out.push("{\"drive_id\":${quote(d.id)},\"path_on_host\":${quote(d.path)},\"is_root_device\":${d.root},\"is_read_only\":${d.read_only},\"partuuid\":${opt(d.partuuid)},\"cache_type\":${quote(d.cache)},\"io_engine\":\"${if d.async_io { "Async" } else { "Sync" }}\",\"image_format\":\"${if d.vmdk { "Vmdk" } else { "Raw" }}\",\"discard\":${d.discard}")
+        if d.queues_given { out.push(",\"num_queues\":${d.queues}") }
+        if d.shape is .Some(s) {
+            out.push(",\"blk_size\":${s.block},\"topology\":{\"physical_block_exp\":${s.exponent},\"alignment_offset\":${s.offset},\"min_io_size\":${s.min_io},\"opt_io_size\":${s.opt_io}}")
+        }
+        out.push(",\"rate_limiter\":${d.rates.json()}}")
     }
     out.push("],\"network-interfaces\":[")
     for i in 0..c.ifaces.len() {

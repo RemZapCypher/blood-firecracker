@@ -1,124 +1,317 @@
-/// The virtio block device, from `devices/virtio/block/virtio`. Requests run synchronously.
+/// The virtio block device, from `devices/virtio/block/virtio`. Requests run at once, or on an
+/// io_uring when the drive asks for the asynchronous engine.
 namespace fc.block
 
 const SECTOR: u64 = 512
 const OK: u8 = 0
 const IOERR: u8 = 1
 const UNSUPPORTED: u8 = 2
+const READ: u32 = 0
+const WRITE: u32 = 1
+const FLUSH: u32 = 4
+const GET_ID: u32 = 8
+const DISCARD: u32 = 11
+const F_DISCARD: u64 = 13
+const MAX_DISCARD_SECTORS: u32 = 262144
 
-pub struct Block { counts: fc.metrics.Counters, t: fc.virtio.Transport, id: str, fd: i32, sectors: u64, read_only: bool, limiter: fc.limiter.Limiter }
+/// How a disk presents itself: its logical block size, and in those blocks its layout.
+@derive(Copy)
+pub struct Shape { block: u32 = 512, exponent: u8 = 0, offset: u8 = 0, min_io: u16 = 0, opt_io: u32 = 128 }
 
-fn capacity(sectors: u64) -> Vec<u8> {
+/// A request the kernel is still working on.
+@derive(Copy)
+struct Pending { queue: u64, head: u16, kind: u32, bytes: u64, status: fc.sys.Raw, start: u64 }
+
+pub struct Block {
+    counts: fc.metrics.Counters, t: fc.virtio.Transport, id: str, fd: i32, sectors: u64, read_only: bool,
+    limiter: fc.limiter.Limiter,
+    ring: Option<fc.uring.Ring> = .None,
+    /// What the ring's slots hold.
+    pending: Vec<Option<Pending>> = [],
+    /// Requests wait until the ring has room.
+    stalled: bool = false,
+    /// The pieces of a VMDK image; a raw one has none.
+    extents: Vec<fc.vmdk.Extent> = [],
+}
+
+/// Asks a host block device for its shape; a regular file has none.
+fn query(fd: i32) -> Option<Shape> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    // BLKSSZGET, BLKPBSZGET, BLKIOMIN, BLKIOOPT
+    let i: u64 = 0
+    for request in [0x1268u64, 0x127b, 0x1278, 0x1279] {
+        if (fc.sys.Sys.ioctl(fd, request, b.at(i * 8, 4)) ?? -1) < 0 { return .None }
+        i += 1
+    }
+    let block = b.get32(0)
+    if block == 0 { return .None }
+    let exponent: u8 = 0
+    let size = b.get32(8)
+    while block < size { exponent += 1; size = size >> 1 }
+    .Some(Shape { block, exponent, min_io: std.num.min(b.get32(16) / block, 65535).to_u16(), opt_io: b.get32(24) / block })
+}
+
+/// `struct virtio_blk_config`, up to the discard limits.
+fn config(sectors: u64, s: Shape, queues: u64) -> Vec<u8> {
     let c: Vec<u8> = []
     c.push_u64_le(sectors)
+    for v in [0u32, 0, 0, s.block] { c.push_u32_le(v) }
+    c.push(s.exponent)
+    c.push(s.offset)
+    c.push_u16_le(s.min_io)
+    c.push_u32_le(s.opt_io)
+    c.push_u16_le(0)
+    c.push_u16_le(queues.to_u16())
+    c.push_u32_le(MAX_DISCARD_SECTORS)
+    c.push_u32_le(1)
+    c.push_u32_le(s.block / 512)
     c
 }
 
-/// Opens the file at `path` as a disk. Only a `writeback` drive offers the guest a flush, as in
-/// Firecracker; the default is to leave durability to the host's page cache. A trailing partial sector is ignored.
-pub fn open(id: str, path: str, read_only: bool, writeback: bool, limiter: fc.limiter.Limiter) -> Block needs { fc.sys.Sys } fails { fc.sys.Error } {
+/// Opens the file at `path` and measures it in sectors; a trailing partial sector is ignored.
+pub fn open_file(path: str, read_only: bool) -> (i32, u64) needs { fc.sys.Sys } fails { fc.sys.Error } {
     let fd = fc.sys.open(path, if read_only { fc.sys.O_RDONLY } else { fc.sys.O_RDWR })?
-    let sectors = fc.sys.file_size(fd)? / SECTOR
-    let features: u64 = (if writeback { 1 << 9 } else { 0 }) | (if read_only { 1 << 5 } else { 0 })
-    Block { counts: fc.metrics.new(fc.metrics.BLOCK), t: fc.virtio.Transport.new(2, features, capacity(sectors), 1), id: id.clone(), fd, sectors, read_only, limiter }
+    (fd, fc.sys.file_size(fd)? / SECTOR)
 }
 
-/// Takes over the file of `fresh`; the caller interrupts the guest, which reads the new capacity.
-pub fn Block.adopt(mut b: Block, fresh: Block) needs { fc.sys.Sys } {
+/// Opens the disk `d`. Only a `Writeback` drive offers the guest a flush, as in Firecracker; the
+/// default is to leave durability to the host's page cache.
+pub fn open(d: fc.config.Drive) -> Block needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let (fd, sectors) = open_file(d.path, d.read_only)?
+    let extents: Vec<fc.vmdk.Extent> = []
+    if d.vmdk {
+        extents = fc.vmdk.open(d.path)?
+        sectors = fc.vmdk.sectors(extents)
+    }
+    let shape = d.shape ?? { if d.vmdk { Shape {} } else { query(fd)? ?? Shape {} } }
+    // EVENT_IDX, BLK_SIZE, TOPOLOGY, MQ, and FLUSH, RO, DISCARD as configured
+    let features: u64 = (1 << 29) | (1 << 6) | (1 << 10) | (1 << 12)
+        | (if d.cache == "Writeback" { 1 << 9 } else { 0 }) | (if d.read_only { 1 << 5 } else { 0 }) | (if d.discard { 1 << F_DISCARD } else { 0 })
+    let t = fc.virtio.Transport.new(2, features, config(sectors, shape, d.queues), d.queues)
+    let ring: Option<fc.uring.Ring> = if d.async_io { .Some(fc.uring.open(fd)?) } else { .None }
+    Block {
+        counts: fc.metrics.new(fc.metrics.BLOCK), t, id: d.id.clone(), fd, sectors, read_only: d.read_only,
+        limiter: d.rates.limiter(), ring, pending: Vec.filled(if d.async_io { fc.uring.SLOTS } else { 0 }, Option.None), extents,
+    }
+}
+
+/// Puts the file `fd` in place of the disk's own; the caller interrupts the guest, which reads the
+/// new capacity.
+pub fn Block.adopt(mut b: Block, m: fc.mem.GuestMemory, fd: i32, sectors: u64) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if b.ring is .Some(old) {
+        let _ = b.settle(m)
+        // A ring keeps the files it began with.
+        b.ring = .Some(fc.uring.open(fd)?)
+        old.close()
+    }
     let _ = fc.sys.Sys.close(b.fd) ?? -1
-    b.fd = fresh.fd
-    b.sectors = fresh.sectors
-    b.t.config = capacity(fresh.sectors)
+    b.fd = fd
+    b.sectors = sectors
+    for i in 0..8 { b.t.config[i] = (sectors >> (i * 8)).to_u8() }
     b.t.mark_config()
     b.counts.add(fc.metrics.BLOCK_UPDATE_COUNT, 1)
 }
 
-/// Serves the queue until it is empty or out of tokens; answers whether to interrupt.
+/// Serves every queue until it is empty or out of tokens; answers whether to interrupt.
 pub fn Block.process(mut b: Block, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     if !b.t.is_active() { return false }
     b.counts.add(fc.metrics.BLOCK_QUEUE_EVENT_COUNT, 1)
-    let q = b.t.queues[0]
+    b.stalled = false
     let served = false
     let broken = false
-    try {
-        while q.pop(m)? is .Some(c) {
-            let w = fc.virtio.windows(m, c.segs)
-            let bytes = if w.len() > 2 { fc.virtio.total_len(w[1..w.len() - 1]) } else { 0 }
-            if !b.limiter.consume(bytes, now) {
-                q.unpop()
-                b.counts.add(fc.metrics.BLOCK_RATE_LIMITER_THROTTLED_EVENTS, 1)
-                break
-            }
-            let start = std.perf.now_ns()
-            let written = b.serve(c.segs, w)
-            b.count(w, bytes, written, (std.perf.now_ns() - start) / 1000)
-            q.push_used(m, c.head, written)?
-            served = true
-        }
-    } catch { fc.virtio.BrokenQueue {} => { broken = true } }
-    b.t.queues[0] = q
-    if served { b.t.mark_used() }
+    for i in 0..b.t.queues.len() {
+        try { if b.serve_queue(m, i, now)? { served = true } } catch { fc.virtio.BrokenQueue {} => { broken = true } }
+    }
+    if b.ring is .Some(r) { let ring = r; ring.submit(); b.ring = .Some(ring) }
+    b.end(m, served, broken)
+}
+
+fn Block.end(mut b: Block, m: fc.mem.GuestMemory, served: bool, broken: bool) -> bool needs { std.Unsafe } {
+    let irq = served && b.t.finish(m)
     if broken { b.t.break_down(); b.counts.add(fc.metrics.BLOCK_EVENT_FAILS, 1) }
-    served || broken
+    irq || broken
+}
+
+fn Block.serve_queue(mut b: Block, m: fc.mem.GuestMemory, i: u64, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } fails { fc.virtio.BrokenQueue } {
+    let q = b.t.queues[i]
+    let served = false
+    while q.pop(m)? is .Some(c) {
+        let w = fc.virtio.windows(m, c.segs)
+        let bytes = if w.len() > 2 { fc.virtio.total_len(w[1..w.len() - 1]) } else { 0 }
+        if b.is_full() {
+            q.unpop()
+            b.stalled = true
+            b.counts.bump("io_engine_throttled_events")
+            break
+        }
+        if !b.limiter.consume(bytes, now) {
+            q.unpop()
+            b.counts.add(fc.metrics.BLOCK_RATE_LIMITER_THROTTLED_EVENTS, 1)
+            break
+        }
+        let start = std.perf.now_ns()
+        if b.start(c, w, i, bytes, start) { continue }
+        let written = b.serve(c.segs, w)
+        b.count(w, bytes, written, start)
+        q.push_used(m, c.head, written)?
+        served = true
+    }
+    b.t.queues[i] = q
+    served
+}
+
+fn Block.is_full(b: Block) -> bool {
+    if b.ring is .None { return false }
+    for p in b.pending { if p is .None { return false } }
+    true
+}
+
+/// Hands a request to the kernel; answers false for one that is not valid or not for the ring.
+fn Block.start(mut b: Block, c: fc.virtio.Chain, w: [fc.sys.Raw], queue: u64, bytes: u64, start: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let .Some(r) = b.ring else { return false }
+    if !is_whole(c.segs, w) { return false }
+    let ring = r
+    let last = w.len() - 1
+    let kind = w[0].get32(0)
+    let sector = w[0].get64(8)
+    if kind == READ || kind == WRITE { if !b.can_transfer(kind == READ, sector, c.segs[1..last], w[1..last]) || last > 128 { return false } }
+    else if kind != FLUSH { return false }
+    for slot in 0..b.pending.len() {
+        if b.pending[slot] is .Some(_) { continue }
+        b.pending[slot] = .Some(Pending { queue, head: c.head, kind, bytes, status: w[last], start })
+        ring.push(slot, if kind == READ { fc.uring.READV } else if kind == WRITE { fc.uring.WRITEV } else { fc.uring.FSYNC }, w[1..last], sector * SECTOR)
+        b.ring = .Some(ring)
+        return true
+    }
+    false
+}
+
+/// The descriptor that tells of finished requests, for the event loop.
+pub fn Block.completions(b: Block) -> Option<i32> { if b.ring is .Some(r) { .Some(r.event) } else { .None } }
+
+/// Returns what the kernel has finished to the guest; answers whether to interrupt.
+pub fn Block.complete(mut b: Block, m: fc.mem.GuestMemory) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let .Some(r) = b.ring else { return false }
+    let served = false
+    let broken = false
+    while r.pop() is .Some((slot, result)) {
+        if slot >= b.pending.len() { continue }
+        let .Some(p) = b.pending[slot] else { continue }
+        b.pending[slot] = .None
+        let ok = result >= 0 && (p.kind == FLUSH || result.to_u64() == p.bytes)
+        p.status.put8(0, if ok { OK } else { IOERR })
+        b.tally(p.kind, ok, p.bytes, p.start)
+        let q = b.t.queues[p.queue]
+        try { q.push_used(m, p.head, if ok && p.kind == READ { p.bytes.to_u32() + 1 } else { 1 })? } catch { fc.virtio.BrokenQueue {} => { broken = true } }
+        b.t.queues[p.queue] = q
+        served = true
+    }
+    b.end(m, served, broken)
+}
+
+/// Waits for every request the kernel has; answers whether to interrupt.
+pub fn Block.settle(mut b: Block, m: fc.mem.GuestMemory) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let .Some(r) = b.ring else { return false }
+    let left: u64 = 0
+    for p in b.pending { if p is .Some(_) { left += 1 } }
+    if left == 0 { return false }
+    r.wait(left)
+    b.complete(m)
+}
+
+/// The guest reset the device: nothing may write to its memory any more.
+pub fn Block.reset(mut b: Block) needs { fc.sys.Sys, std.Unsafe } {
+    let .Some(r) = b.ring else { return }
+    let left: u64 = 0
+    for p in b.pending { if p is .Some(_) { left += 1 } }
+    r.wait(left)
+    while r.pop() is .Some(_) {}
+    b.pending = Vec.filled(b.pending.len(), Option.None)
+    b.stalled = false
 }
 
 /// Counts one request that has just run.
-fn Block.count(mut b: Block, w: [fc.sys.Raw], bytes: u64, written: u32, us: u64) needs { std.Unsafe } {
+fn Block.count(mut b: Block, w: [fc.sys.Raw], bytes: u64, written: u32, start: u64) needs { std.Unsafe } {
     if written == 0 { b.counts.add(fc.metrics.BLOCK_INVALID_REQS_COUNT, 1); return }
-    let failed = w[w.len() - 1].get8(0) != OK
-    if failed { b.counts.add(fc.metrics.BLOCK_EXECUTE_FAILS, 1); return }
-    match w[0].get32(0) {
-        0 => {
+    b.tally(w[0].get32(0), w[w.len() - 1].get8(0) == OK, bytes, start)
+}
+
+fn Block.tally(mut b: Block, kind: u32, ok: bool, bytes: u64, start: u64) {
+    if !ok { b.counts.add(fc.metrics.BLOCK_EXECUTE_FAILS, 1); return }
+    let us = (std.perf.now_ns() - start) / 1000
+    match kind {
+        READ => {
             b.counts.add(fc.metrics.BLOCK_READ_COUNT, 1)
             b.counts.add(fc.metrics.BLOCK_READ_BYTES, bytes)
             b.counts.time(fc.metrics.BLOCK_READ_AGG, us)
         },
-        1 => {
+        WRITE => {
             b.counts.add(fc.metrics.BLOCK_WRITE_COUNT, 1)
             b.counts.add(fc.metrics.BLOCK_WRITE_BYTES, bytes)
             b.counts.time(fc.metrics.BLOCK_WRITE_AGG, us)
         },
-        4 => b.counts.add(fc.metrics.BLOCK_FLUSH_COUNT, 1),
+        FLUSH => b.counts.add(fc.metrics.BLOCK_FLUSH_COUNT, 1),
         _ => {},
     }
 }
 
-/// Runs one request: a 16-byte header, data segments, then a status byte the device writes.
-/// Answers how many bytes it wrote to guest memory.
+/// Whether a chain has a request's shape: a 16-byte header, data, then a status byte to write.
+fn is_whole(segs: [fc.virtio.Seg], w: [fc.sys.Raw]) -> bool {
+    if w.len() < 2 || segs[0].write || w[0].len < 16 { return false }
+    segs[w.len() - 1].write && w[w.len() - 1].len > 0
+}
+
+/// Runs one request; answers how many bytes it wrote to guest memory.
 fn Block.serve(b: Block, segs: Vec<fc.virtio.Seg>, w: Vec<fc.sys.Raw>) -> u32 needs { fc.sys.Sys, std.Unsafe } {
-    if w.len() < 2 || segs[0].write || w[0].len < 16 { return 0 }
+    if !is_whole(segs, w) { return 0 }
     let last = w.len() - 1
-    if !segs[last].write || w[last].len == 0 { return 0 }
-    let kind = w[0].get32(0)
-    let (code, written) = b.execute(kind, w[0].get64(8), segs[1..last], w[1..last])
+    let (code, written) = b.execute(w[0].get32(0), w[0].get64(8), segs[1..last], w[1..last])
     w[last].put8(0, code)
     written + 1
 }
 
 fn Block.execute(b: Block, kind: u32, sector: u64, segs: [fc.virtio.Seg], data: [fc.sys.Raw]) -> (u8, u32) needs { fc.sys.Sys, std.Unsafe } {
     match kind {
-        0 | 1 => b.transfer(kind == 0, sector, segs, data),
-        4 => (if (fc.sys.Sys.fdatasync(b.fd) ?? -1) == 0 { OK } else { IOERR }, 0),
-        8 => {
+        READ | WRITE => b.transfer(kind == READ, sector, segs, data),
+        FLUSH => (if (fc.sys.Sys.fdatasync(b.fd) ?? -1) == 0 { OK } else { IOERR }, 0),
+        GET_ID => {
             if data.len() != 1 || !segs[0].write || data[0].len < 20 { return (IOERR, 0) }
             for i in 0..20 { data[0].put8(i, if i < b.id.len() { b.id.byte(i) } else { 0 }) }
             (OK, 20)
         },
+        DISCARD => (if b.t.has(F_DISCARD) { b.discard(segs, data) } else { UNSUPPORTED }, 0),
         _ => (UNSUPPORTED, 0),
     }
 }
 
-/// Moves data straight between the file and guest memory.
-fn Block.transfer(b: Block, to_guest: bool, sector: u64, segs: [fc.virtio.Seg], data: [fc.sys.Raw]) -> (u8, u32) needs { fc.sys.Sys } {
-    if !to_guest && b.read_only { return (IOERR, 0) }
-    for s in segs { if s.write != to_guest { return (IOERR, 0) } }
+/// Frees one range of the file, a `struct virtio_blk_discard_write_zeroes`.
+fn Block.discard(b: Block, segs: [fc.virtio.Seg], data: [fc.sys.Raw]) -> u8 needs { fc.sys.Sys, std.Unsafe } {
+    if data.len() != 1 || segs[0].write || data[0].len != 16 { return IOERR }
+    let sector = data[0].get64(0)
+    let count = data[0].get32(8)
+    if count == 0 || count > MAX_DISCARD_SECTORS || data[0].get32(12) != 0 { return IOERR }
+    if sector > b.sectors || count.to_u64() > b.sectors - sector { return IOERR }
+    // FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
+    if (fc.sys.Sys.fallocate(b.fd, 3, (sector * SECTOR).to_i64(), (count.to_u64() * SECTOR).to_i64()) ?? -1) == 0 { OK } else { IOERR }
+}
+
+fn Block.can_transfer(b: Block, to_guest: bool, sector: u64, segs: [fc.virtio.Seg], data: [fc.sys.Raw]) -> bool {
+    if !to_guest && b.read_only { return false }
+    for s in segs { if s.write != to_guest { return false } }
     let total = fc.virtio.total_len(data)
-    if total % SECTOR != 0 || sector > b.sectors || total / SECTOR > b.sectors - sector { return (IOERR, 0) }
+    total % SECTOR == 0 && sector <= b.sectors && total / SECTOR <= b.sectors - sector
+}
+
+/// Moves data straight between the file and guest memory.
+fn Block.transfer(b: Block, to_guest: bool, sector: u64, segs: [fc.virtio.Seg], data: [fc.sys.Raw]) -> (u8, u32) needs { fc.sys.Sys, std.Unsafe } {
+    if !b.can_transfer(to_guest, sector, segs, data) { return (IOERR, 0) }
     let off = sector * SECTOR
     for w in data {
-        let ok = if to_guest { fc.sys.read_exact(b.fd, w, off) } else { fc.sys.write_exact(b.fd, w, off) }
+        let ok = if b.extents.len() > 0 { fc.vmdk.read(b.extents, w, off) }
+            else if to_guest { fc.sys.read_exact(b.fd, w, off) } else { fc.sys.write_exact(b.fd, w, off) }
         if !ok { return (IOERR, 0) }
         off += w.len
     }
-    (OK, if to_guest { total.to_u32() } else { 0 })
+    (OK, if to_guest { fc.virtio.total_len(data).to_u32() } else { 0 })
 }

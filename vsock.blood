@@ -67,7 +67,7 @@ pub fn open(cid: u64, path: str) -> Vsock needs { fc.sys.Sys, std.Unsafe } fails
     let config: Vec<u8> = []
     config.push_u64_le(cid)
     Vsock {
-        counts: fc.metrics.new(fc.metrics.VSOCK), t: fc.virtio.Transport.new(19, 0, move config, 3), cid, path: path.clone(),
+        counts: fc.metrics.new(fc.metrics.VSOCK), t: fc.virtio.Transport.new(19, 1 << fc.virtio.F_EVENT_IDX, move config, 3), cid, path: path.clone(),
         listener: fc.sys.unix_listen(path)?, iov: fc.sys.alloc(16384)?,
         conns: [], pending: [], resets: [], last_port: HOST_PORTS - 1,
     }
@@ -208,9 +208,9 @@ pub fn Vsock.process(mut v: Vsock, m: fc.mem.GuestMemory, now: u64) -> bool need
         v.t.queues[TX] = q
         if v.deliver(m, now)? { served = true }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
-    if served { v.t.mark_used() }
+    let irq = served && v.t.finish(m)
     if broken { v.t.break_down(); v.counts.add(fc.metrics.VSOCK_MUXER_EVENT_FAILS, 1) }
-    served || broken
+    irq || broken
 }
 
 /// Handles one packet from the guest.

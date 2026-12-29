@@ -44,7 +44,7 @@ pub fn open(id: str, tap_name: str, mac: Option<[u8; 6]>, mtu: Option<u64>, mmds
         config[11] = (n >> 8).to_u8()
         features |= F_MTU
     }
-    let t = fc.virtio.Transport.new(1, features, move config, 2)
+    let t = fc.virtio.Transport.new(1, features | (1 << fc.virtio.F_EVENT_IDX), move config, 2)
     t.writable_to = 6
     Net {
         counts: fc.metrics.new(fc.metrics.NET), t, id: id.clone(), tap: fd, iov: fc.sys.alloc(65536)?, rx_limiter: rx, tx_limiter: tx,
@@ -97,9 +97,9 @@ pub fn Net.transmit(mut n: Net, m: fc.mem.GuestMemory, store: fc.mmds.Store, now
         }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
     n.t.queues[TX] = q
-    if served { n.t.mark_used() }
+    let irq = served && n.t.finish(m)
     if broken { n.t.break_down(); n.counts.add(fc.metrics.NET_EVENT_FAILS, 1) }
-    served || broken
+    irq || broken
 }
 
 /// Copies up to `max` bytes of a frame out of its buffers, past the virtio header.
@@ -156,9 +156,9 @@ pub fn Net.receive(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
             served = true
         }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
-    if served { n.t.mark_used() }
+    let irq = served && n.t.finish(m)
     if broken { n.t.break_down(); n.counts.add(fc.metrics.NET_EVENT_FAILS, 1) }
-    served || broken
+    irq || broken
 }
 
 /// Receives one frame into as many chains as it needs; answers whether there was one.

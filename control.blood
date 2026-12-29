@@ -337,8 +337,10 @@ fn update_drive(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: 
         if c.drives[i].id != id { continue }
         let rates = fc.config.read_rates(j.opt_field("rate_limiter")?, c.drives[i].rates)?
         if j.opt_str("path_on_host")? is .Some(path) {
-            let fresh = fc.block.open(id, path, c.drives[i].read_only, false, fc.limiter.Limiter {})?
-            vm.devices.with { mut d => d.blocks[i].adopt(fresh) }
+            if c.drives[i].vmdk { fail fc.sys.Error { what: "Unable to patch the block device: a VMDK image cannot be replaced" } }
+            let (fd, sectors) = fc.block.open_file(path, c.drives[i].read_only)?
+            let m = vm.mem
+            vm.devices.with { mut d => d.blocks[i].adopt(m, fd, sectors)? }
             c.drives[i].path = path
             vm.interrupt(i)
         }
@@ -480,7 +482,10 @@ fn watch_devices(mut d: fc.vmm.Devices, mut p: fc.sys.PollSet, mut taps: Vec<(u6
         d.vsocks[i].watch(mut p)
         if d.vsocks[i].is_timing() { timeout = std.num.min(timeout, 100) }
     }
-    for b in d.blocks { if b.limiter.blocked { timeout = 5 } }
+    for b in d.blocks {
+        if b.limiter.blocked { timeout = 5 }
+        if b.completions() is .Some(fd) { let _ = p.add(fd, fc.sys.POLLIN) }
+    }
     for r in d.rngs { if r.limiter.blocked { timeout = 5 } }
     for p in d.pmems { if p.limiter.blocked { timeout = 5 } }
     for b in d.balloons { if b.interval_s > 0 { timeout = std.num.min(timeout, 500) } }
@@ -493,7 +498,11 @@ fn serve_devices(mut d: fc.vmm.Devices, p: fc.sys.PollSet, ready: Vec<u64>, m: f
     for n in 0..d.slots.len() {
         let i = d.slots[n].index
         let irq = match d.slots[n].kind {
-            .Block => d.blocks[i].limiter.blocked && d.blocks[i].process(m, now),
+            .Block => {
+                let done = d.blocks[i].complete(m)
+                let more = (d.blocks[i].limiter.blocked || d.blocks[i].stalled) && d.blocks[i].process(m, now)
+                done || more
+            },
             .Net => {
                 let sent = d.nets[i].tx_limiter.blocked && d.transmit(i, m, now)
                 let due = d.nets[i].rx_limiter.blocked || d.nets[i].mmds_due(now)

@@ -59,6 +59,7 @@ pub shareable extern service Sys {
     fn pthread_sigmask(how: i32, set: u64, old: u64) -> i32 = "pthread_sigmask"
     fn sigtimedwait(set: u64, info: u64, timeout: u64) -> i32 fails { std.os.Errno } = "sigtimedwait"
     fn lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32 fails { std.os.Errno } = "fallocate"
     fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync"
     fn tcgetattr(fd: i32, termios: u64) -> i32 fails { std.os.Errno } = "tcgetattr"
     fn tcsetattr(fd: i32, how: i32, termios: u64) -> i32 fails { std.os.Errno } = "tcsetattr"
@@ -112,6 +113,17 @@ pub fn Raw.put64(r: Raw, off: u64, v: u64) needs { std.Unsafe } {
 pub fn Raw.load64(r: Raw, off: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(r.at(off, 8)).read() }
 pub fn Raw.store64(r: Raw, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(r.at(off, 8)).write(v) }
 /// A single 16-bit load or store at an aligned address, for ring indexes the guest races on.
+pub fn Raw.load32(r: Raw, off: u64) -> u32 needs { std.Unsafe } {
+    let v = std.ffi.MutPtr.from_raw<u32>(r.at(off, 4)).read()
+    std.sync.fence(.SeqCst)
+    v
+}
+pub fn Raw.store32(r: Raw, off: u64, v: u32) needs { std.Unsafe } {
+    std.sync.fence(.SeqCst)
+    std.ffi.MutPtr.from_raw<u32>(r.at(off, 4)).write(v)
+    std.sync.fence(.SeqCst)
+}
+pub fn Raw.clear(r: Raw) needs { std.Unsafe } { for i in 0..r.len { r.put8(i, 0) } }
 pub fn Raw.load16(r: Raw, off: u64) -> u16 needs { std.Unsafe } {
     let v = std.ffi.MutPtr.from_raw<u16>(r.at(off, 2)).read()
     std.sync.fence(.SeqCst)

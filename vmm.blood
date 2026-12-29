@@ -105,7 +105,7 @@ pub fn new_devices(c: fc.config.Config, vm: i32) -> Devices needs { fc.sys.Sys, 
     }
     for x in c.drives {
         d.slots.push(Slot { kind: .Block, index: d.blocks.len() })
-        d.blocks.push(fc.block.open(x.id, x.path, x.read_only, x.cache == "Writeback", x.rates.limiter())?)
+        d.blocks.push(fc.block.open(x)?)
     }
     for x in c.ifaces {
         d.slots.push(Slot { kind: .Net, index: d.nets.len() })
@@ -453,6 +453,7 @@ fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, si
         .Reset => {
             d.wake = true
             if s.kind == .Vsock { d.vsocks[i].reset() }
+            if s.kind == .Block { d.blocks[i].reset() }
             if s.kind == .Balloon { d.balloons[i].reset() }
             if s.kind == .Net { d.nets[i].starved = false }
             false
@@ -534,6 +535,13 @@ fn Devices.transport(d: Devices, s: Slot) -> view fc.virtio.Transport {
     }
 }
 
+/// Waits for the disk requests the kernel still has, before a snapshot; answers the slots to interrupt.
+pub fn Devices.settle(mut d: Devices, m: fc.mem.GuestMemory) -> Vec<u64> needs { fc.sys.Sys, std.Unsafe } {
+    let out: Vec<u64> = []
+    for i in 0..d.blocks.len() { if d.blocks[i].settle(m) { out.push(d.slot_of(.Block, i)) } }
+    out
+}
+
 pub fn Devices.save(d: Devices, mut out: Vec<u8>) {
     d.uart.save(mut out)
     d.keyboard.save(mut out)
@@ -552,9 +560,9 @@ pub fn Devices.restore(mut d: Devices, mut r: fc.state.Reader, m: fc.mem.GuestMe
     d.keyboard.restore(mut r)?
     for i in 0..d.blocks.len() {
         // The file may have been replaced by one of another size.
-        let config = d.blocks[i].t.config.clone()
+        let size = d.blocks[i].t.config[0..8].to_vec()
         d.blocks[i].t.restore(mut r, m)?
-        if d.blocks[i].t.config != config { d.blocks[i].t.config = move config; d.blocks[i].t.mark_config() }
+        if d.blocks[i].t.config[0..8] != size[..] { for n in 0..8 { d.blocks[i].t.config[n] = size[n] }; d.blocks[i].t.mark_config() }
         d.blocks[i].limiter.restore(mut r)?
     }
     for i in 0..d.nets.len() {

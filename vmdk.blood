@@ -1,0 +1,83 @@
+/// Read-only VMDK images made of a text descriptor and flat files beside it, from
+/// `devices/virtio/block/virtio/io/format/vmdk.rs`.
+namespace fc.vmdk
+
+@derive(Copy)
+pub enum Source { File(i32, u64), Zeros, Nothing }
+
+/// Consecutive sectors of the disk, and where they come from.
+@derive(Copy)
+pub struct Extent { sectors: u64, source: Source }
+
+fn bad(why: str) -> fc.sys.Error { fc.sys.Error { what: "Failed to open VMDK image: $why" } }
+
+pub fn sectors(list: Vec<Extent>) -> u64 {
+    let n: u64 = 0
+    for e in list { n += e.sectors }
+    n
+}
+
+/// One extent line: `RW 2048 FLAT "disk-flat.vmdk" 0`. Answers its size, kind, file and offset; none
+/// for a line of another sort.
+pub fn parse(line: str) -> Option<(u64, str, str, u64)> fails { fc.sys.Error } {
+    let words = std.text.split_whitespace(line)
+    if words.len() < 3 { return .None }
+    if words[0] != "RW" && words[0] != "RDONLY" && words[0] != "NOACCESS" { return .None }
+    let n = std.text.parse_u64(words[1]) ?? { fail bad("bad extent size in <$line>") }
+    if n == 0 || n > 1 << 50 { fail bad("bad extent size in <$line>") }
+    if words[0] == "NOACCESS" { return .Some((n, "NOACCESS", "", 0)) }
+    if words[2] == "ZERO" { return .Some((n, "ZERO", "", 0)) }
+    if words[2] != "FLAT" && words[2] != "VMFS" { fail bad("extents of type ${words[2]} are not supported") }
+    let parts = std.text.split(line, "\"")
+    if parts.len() != 3 { fail bad("no file name in <$line>") }
+    let tail = std.text.trim(parts[2])
+    let offset = if tail == "" { 0 } else { std.text.parse_u64(tail) ?? { fail bad("bad offset in <$line>") } }
+    if offset > 1 << 50 { fail bad("bad offset in <$line>") }
+    .Some((n, "FLAT", parts[1].clone(), offset))
+}
+
+/// Opens the image `path` describes. Its files must be regular ones in the same directory.
+pub fn open(path: str) -> Vec<Extent> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let text = fc.sys.read_text(path)?
+    if !text.contains("version=1") { fail bad("$path is not a VMDK descriptor") }
+    let names = std.text.split(path, "/")
+    let dir = path[0..path.len() - names[names.len() - 1].len()].clone()
+    let out: Vec<Extent> = []
+    for line in std.text.split(text, "\n") {
+        let .Some((n, kind, file, offset)) = parse(std.text.trim(line))? else { continue }
+        if kind == "ZERO" { out.push(Extent { sectors: n, source: .Zeros }); continue }
+        if kind == "NOACCESS" { out.push(Extent { sectors: n, source: .Nothing }); continue }
+        if file.contains("/") || file == "" || file == "." || file == ".." { fail bad("extent $file must be in the directory of the descriptor") }
+        // O_NOFOLLOW and O_NONBLOCK: a FIFO without a writer must not hold us up.
+        let fd = fc.sys.open("$dir$file", fc.sys.O_RDONLY | 0x20800)?
+        let one = fc.sys.alloc(4096)?
+        defer { let _ = fc.sys.Sys.munmap(one.addr, one.len) ?? -1 }
+        if (fc.sys.Sys.pread(fd, one.addr, 1, 0) ?? -1) != 1 { fail bad("extent $file is empty or not a regular file") }
+        if fc.sys.file_size(fd)? / 512 < offset + n { fail bad("extent $file is too short") }
+        out.push(Extent { sectors: n, source: .File(fd, offset * 512) })
+    }
+    if out.len() == 0 { fail bad("$path names no extents") }
+    out
+}
+
+/// Fills `dst` from byte `off` of the disk; false when part of it cannot be read.
+pub fn read(list: Vec<Extent>, dst: fc.sys.Raw, off: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let done: u64 = 0
+    let base: u64 = 0
+    for e in list {
+        let size = e.sectors * 512
+        if done < dst.len && off + done < base + size {
+            let at = off + done - base
+            let piece = dst.sub(done, std.num.min(dst.len - done, size - at))
+            let ok = match e.source {
+                .File(fd, start) => fc.sys.read_exact(fd, piece, start + at),
+                .Zeros => { piece.clear(); true },
+                .Nothing => false,
+            }
+            if !ok { return false }
+            done += piece.len
+        }
+        base += size
+    }
+    done == dst.len
+}

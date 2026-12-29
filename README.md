@@ -19,6 +19,8 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 - virtio-mmio block, network (TAP, with offloads), vsock, balloon (statistics, free page hinting and
   reporting), pmem, memory hotplug (virtio-mem), and entropy
 - The metadata service (MMDS), versions 1 and 2
+- Block devices with several queues, discard, block size and topology, read-only VMDK images (flat ones),
+  and the synchronous or the io_uring engine
 - Rate limiters on block, network, pmem and entropy
 - The API over a Unix socket: configuration, `InstanceStart`, pause and resume, `SendCtrlAltDel`, and
   updates to drives, network interfaces, pmem devices, hotplug memory and the balloon
@@ -33,8 +35,7 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 
 ## Not ported yet
 
-PCI and device hotplug, gdb, vhost-user and io_uring block engines, block discard and multiple queues,
-and aarch64. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
+PCI and device hotplug, gdb, vhost-user block devices, and aarch64. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
 
 ## Build and run
 
@@ -67,7 +68,8 @@ sudo build/static/jailer --id vm-1 --exec-file build/static/firecracker --uid 12
 
 `blood test` runs the unit tests. `tests/boot.sh` boots real guests, `tests/api.sh` drives one through the API
 with every device attached, `tests/snapshot.sh` saves and restores one, `tests/shape.sh`
-covers CPU templates and kinds of memory, `tests/memory.sh` pmem, hotplug, hinting and reporting, and `tests/jail.sh` boots one in a jail.
+covers CPU templates and kinds of memory, `tests/memory.sh` pmem, hotplug, hinting and reporting,
+`tests/disk.sh` the block device's options, and `tests/jail.sh` boots one in a jail.
 No test needs root, so two things the jailer does are untested: making device nodes and writing cgroup limits. Nor has
 anything run on an AMD host, on 2 MiB pages, or with a built-in CPU template: those need hardware or root.
 The tests read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see
