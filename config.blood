@@ -27,13 +27,17 @@ pub struct Config {
     vsock: Option<VsockConfig> = .None,
     balloon: Option<BalloonConfig> = .None,
     entropy: Option<Rates> = .None,
+    mmds: Option<fc.mmds.MmdsConfig> = .None,
+    /// The metadata to start with, as JSON.
+    metadata: Option<str> = .None,
+    mmds_limit: u64 = 51200,
     vcpus: u64 = 1,
     mem_mib: u64 = 128,
     smt: bool = false,
 }
 
-const NOT_YET: [str; 7] = [
-    "cpu-config", "logger", "metrics", "mmds-config", "memory-hotplug", "pmem", "device-passthrough",
+const NOT_YET: [str; 6] = [
+    "cpu-config", "logger", "metrics", "memory-hotplug", "pmem", "device-passthrough",
 ]
 
 fn invalid(what: str) -> fc.sys.Error { fc.sys.Error { what: what.clone() } }
@@ -91,6 +95,45 @@ fn Config.read(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.E
     if j.opt_field("vsock")? is .Some(s) { c.set_vsock(s)? }
     if j.opt_field("balloon")? is .Some(s) { c.set_balloon(s)? }
     if j.opt_field("entropy")? is .Some(s) { c.set_entropy(s)? }
+    if j.opt_field("mmds-config")? is .Some(s) { c.set_mmds(s)? }
+}
+
+pub fn Config.set_mmds(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["version", "network_interfaces", "ipv4_address", "imds_compat", "disable_host_get"])?
+    let version = j.str_or("version", "V1")?
+    if version != "V1" && version != "V2" { fail invalid("version must be V1 or V2") }
+    let address = j.str_or("ipv4_address", "169.254.169.254")?
+    if fc.mmds.link_local(address) is .None { fail invalid("MMDS config error: The MMDS IPv4 address is not link local.") }
+    let ifaces: Vec<str> = []
+    let it = j.field("network_interfaces")?
+    while it.next_elem()? is .Some(e) {
+        let id = e.as_str()?
+        let found = false
+        for n in c.ifaces { if n.id == id { found = true } }
+        if !found { fail invalid("MMDS config error: The list of network interface IDs provided contains at least one ID that does not correspond to any existing network interface.") }
+        ifaces.push(id)
+    }
+    if ifaces.len() == 0 { fail invalid("MMDS config error: The list of network interface IDs that allow forwarding MMDS requests is empty.") }
+    c.mmds = .Some(fc.mmds.MmdsConfig {
+        v2: version == "V2", ifaces, address,
+        imds_compat: j.bool_or("imds_compat", false)?, host_get_off: j.bool_or("disable_host_get", false)?,
+    })
+}
+
+/// The address the metadata service answers on, if interface `id` may reach it.
+pub fn Config.mmds_address(c: Config, id: str) -> Option<u32> {
+    if c.mmds is .Some(m) { for i in m.ifaces { if i == id { return fc.mmds.link_local(m.address) } } }
+    .None
+}
+
+/// Replaces the metadata, or merges into it.
+pub fn Config.edit_metadata(mut c: Config, text: str, whole: bool) fails { std.json.Bad, fc.sys.Error } {
+    let s = fc.mmds.Store { data: c.metadata.clone(), limit: c.mmds_limit }
+    try { if whole { s.put(text)? } else { s.patch(text)? } } catch {
+        fc.mmds.Refused { why } => fail invalid("MMDS error: $why"),
+        std.json.Bad { at, field, expected, found } => fail std.json.Bad { at, field, expected, found },
+    }
+    c.metadata = s.data.clone()
 }
 
 pub fn Config.set_boot(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
@@ -330,6 +373,10 @@ pub fn Config.json(c: Config) -> str {
     if c.vsock is .Some(v) { out.push(",\"vsock\":{\"guest_cid\":${v.cid},\"uds_path\":${quote(v.path)}}") }
     if c.balloon is .Some(b) { out.push(",\"balloon\":${b.json()}") }
     if c.entropy is .Some(r) { out.push(",\"entropy\":{\"rate_limiter\":${r.json()}}") }
+    if c.mmds is .Some(m) {
+        let version = if m.v2 { "V2" } else { "V1" }
+        out.push(",\"mmds-config\":{\"version\":\"$version\",\"network_interfaces\":${std.json.encode(m.ifaces)},\"ipv4_address\":${quote(m.address)},\"imds_compat\":${m.imds_compat},\"disable_host_get\":${m.host_get_off}}")
+    }
     out.push("}")
     out
 }

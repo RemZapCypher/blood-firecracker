@@ -1,0 +1,228 @@
+/// The metadata service, from `vmm/src/mmds`: a JSON document the host writes through the API and
+/// the guest reads over HTTP. `fc.tcp` carries the guest's requests here.
+namespace fc.mmds
+
+const TOKEN_PATH: str = "/latest/api/token"
+const MAX_TTL_S: u64 = 21600
+
+pub struct MmdsConfig {
+    v2: bool, ifaces: Vec<str>, address: str, imds_compat: bool, host_get_off: bool,
+}
+
+/// The document, as canonical JSON text; none until the host first writes it.
+pub struct Store {
+    data: Option<str> = .None, limit: u64 = 51200,
+    v2: bool = false, imds_compat: bool = false,
+    key: Vec<u8> = [], aad: str = "",
+}
+
+@derive(Show)
+pub struct Refused { why: str }
+
+/// Parses `text` and writes it back without spaces, with sorted keys and, of a repeated key, only
+/// the last value, as serde does. Parsing also bounds the nesting, so that walking the result
+/// cannot run out of stack.
+pub fn canonical(text: str) -> str fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(text)?
+    write(std.json.Cursor.new(doc.raw()))?
+}
+
+fn write(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Object => {
+            let fields: std.Map<str, str> = std.Map.new()
+            let it = c
+            while it.next_field()? is .Some(f) { fields.insert(f.key_str()?, write(f.value)?) }
+            let keys = fields.keys()
+            keys.sort()
+            let out: Vec<str> = []
+            for k in keys { out.push("${std.json.encode(k)}:${fields.get_cloned(k) ?? "null"}") }
+            "{${std.text.join(out, ",")}}"
+        },
+        .Array => {
+            let out: Vec<str> = []
+            let it = c
+            while it.next_elem()? is .Some(e) { out.push(write(e)?) }
+            "[${std.text.join(out, ",")}]"
+        },
+        .Str => std.json.encode(c.as_str()?),
+        _ => std.bytes.to_str(c.raw()?) ?? "null",
+    }
+}
+
+/// `patch` applied to `target` as an RFC 7396 merge patch. Both are canonical.
+fn merge(target: Option<std.json.Cursor>, patch: std.json.Cursor) -> str fails { std.json.Bad } {
+    if patch.kind()? != .Object { return std.bytes.to_str(patch.raw()?) ?? "null" }
+    let fields: std.Map<str, str> = std.Map.new()
+    let empty = std.json.Cursor.new(std.bytes.of_str("{}"))
+    let old = target ?? empty
+    if old.kind()? != .Object { old = empty }
+    let it = old
+    while it.next_field()? is .Some(f) { fields.insert(f.key_str()?, std.bytes.to_str(f.value.raw()?) ?? "null") }
+    it = patch
+    while it.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if f.value.kind()? == .Null { let _ = fields.remove(key) } else {
+            fields.insert(key.clone(), merge(old.get_field(key)?, f.value)?)
+        }
+    }
+    let keys = fields.keys()
+    keys.sort()
+    let out: Vec<str> = []
+    for k in keys { out.push("${std.json.encode(k)}:${fields.get_cloned(k) ?? "null"}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// Replaces the document.
+pub fn Store.put(mut s: Store, text: str) fails { std.json.Bad, Refused } {
+    let out = canonical(text)?
+    if out.len() > s.limit { fail Refused { why: "The MMDS patch request doesn't fit." } }
+    s.data = .Some(out)
+}
+
+/// Applies a merge patch to the document.
+pub fn Store.patch(mut s: Store, text: str) fails { std.json.Bad, Refused } {
+    let .Some(old) = s.data else { fail Refused { why: "The MMDS data store is not initialized." } }
+    let change = canonical(text)?
+    let out = merge(.Some(std.json.Cursor.new(std.bytes.of_str(old))), std.json.Cursor.new(std.bytes.of_str(change)))?
+    if out.len() > s.limit { fail Refused { why: "The MMDS patch request doesn't fit." } }
+    s.data = .Some(out)
+}
+
+/// What a path names in the document: a status and a body.
+fn Store.lookup(s: Store, path: str, as_json: bool) -> (u64, str) fails { std.json.Bad } {
+    let .Some(text) = s.data else { return missing(path) }
+    let keys: Vec<str> = []
+    for part in std.text.split(path, "/") {
+        // JSON pointer escapes.
+        let slashed = part.replace("~1", "/")
+        if part != "" { keys.push(slashed.replace("~0", "~")) }
+    }
+    descend(std.json.Cursor.new(std.bytes.of_str(text)), keys, 0, path, as_json && !s.imds_compat)?
+}
+
+fn missing(path: str) -> (u64, str) { (404, "Resource not found: $path.") }
+
+/// Follows `keys` from the `i`th on, and shows what they lead to.
+fn descend(at: std.json.Cursor, keys: Vec<str>, i: u64, path: str, as_json: bool) -> (u64, str) fails { std.json.Bad } {
+    if i < keys.len() {
+        match at.kind()? {
+            .Object => { if at.get_field(keys[i])? is .Some(n) { return descend(n, keys, i + 1, path, as_json)? } },
+            .Array => {
+                let want = std.text.parse_u64(keys[i]) ?? std.u64.MAX
+                let n: u64 = 0
+                let it = at
+                while it.next_elem()? is .Some(e) {
+                    if n == want { return descend(e, keys, i + 1, path, as_json)? }
+                    n += 1
+                }
+            },
+            _ => {},
+        }
+        return missing(path)
+    }
+    if as_json { return (200, std.bytes.to_str(at.raw()?) ?? "") }
+    match at.kind()? {
+        .Str => (200, at.as_str()?),
+        .Object => {
+            let out: Vec<str> = []
+            let it = at
+            while it.next_field()? is .Some(f) {
+                let slash = if f.value.kind()? == .Object { "/" } else { "" }
+                out.push("${f.key_str()?}$slash")
+            }
+            (200, std.text.join(out, "\n"))
+        },
+        _ => (501, "Cannot retrieve value. The value has an unsupported type."),
+    }
+}
+
+/// A session token: the expiry time sealed with AES-256-GCM, as nonce, ciphertext and tag.
+pub fn Store.issue(s: Store, nonce: [u8], ttl_s: u64, now_ms: u64) -> Option<str> {
+    let expiry: Vec<u8> = []
+    expiry.push_u64_le(now_ms + ttl_s * 1000)
+    let sealed = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(s.key, nonce, std.bytes.of_str(s.aad), expiry, mut sealed)? } catch { _ => return .None }
+    let token: Vec<u8> = []
+    token.push_bytes(nonce)
+    token.push_bytes(sealed.view_of())
+    .Some(std.enc.base64_str(token, .Standard))
+}
+
+pub fn Store.accepts(s: Store, token: str, now_ms: u64) -> bool {
+    if token.len() > 70 { return false }
+    let raw: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(token), .Standard) ?? []
+    if raw.len() != 36 { return false }
+    let plain = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(s.key, raw[0..12], std.bytes.of_str(s.aad), raw[12..36], mut plain)? } catch { _ => return false }
+    plain.len() == 8 && std.bytes.load_u64_le(plain.view_of(), 0) > now_ms
+}
+
+fn respond(status: u64, kind: str, body: str, extra: str) -> str {
+    let reason = match status {
+        200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found",
+        405 => "Method Not Allowed", _ => "Not Implemented",
+    }
+    "HTTP/1.1 $status $reason\r\nServer: Firecracker API\r\nConnection: keep-alive\r\n${extra}Content-Type: $kind\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+const TEXT: str = "text/plain"
+
+pub fn bad_request(why: str) -> str { respond(400, TEXT, why, "") }
+
+/// The path of a request target, which may be a whole `http://` URL; empty when there is none.
+fn local_path(target: str) -> str {
+    if !target.starts_with("http://") { return target.clone() }
+    let slash = std.text.find_from(target, "/", 7) ?? target.len()
+    target[slash..target.len()].clone()
+}
+
+/// Answers one guest request. `nonce` is twelve fresh random bytes, for a token.
+pub fn Store.answer(s: Store, r: fc.http.Request, nonce: [u8], now_ms: u64) -> str {
+    let path = local_path(r.path)
+    if path == "" { return bad_request("Invalid URI.") }
+    while path.contains("//") { path = path.replace("//", "/") }
+    if r.method == "PUT" { return s.give_token(r, path, nonce, now_ms) }
+    if r.method != "GET" { return respond(405, TEXT, "Not allowed HTTP method.", "Allow: GET, PUT\r\n") }
+    if s.v2 {
+        let token = r.header("x-metadata-token") ?? (r.header("x-aws-ec2-metadata-token") ?? "")
+        if token == "" {
+            return respond(401, TEXT, "No MMDS token provided. Use `X-metadata-token` or `X-aws-ec2-metadata-token` header to specify the session token.", "")
+        }
+        if !s.accepts(token, now_ms) { return respond(401, TEXT, "MMDS token not valid.", "") }
+    }
+    let as_json = (r.header("accept") ?? "") == "application/json"
+    let (status, body) = s.lookup(path, as_json) ?? (404, "Resource not found: $path.")
+    respond(status, if as_json && status == 200 { "application/json" } else { TEXT }, body, "")
+}
+
+fn Store.give_token(s: Store, r: fc.http.Request, path: str, nonce: [u8], now_ms: u64) -> str {
+    // A forwarded request did not come from the guest itself.
+    if r.header("x-forwarded-for") is .Some(_) { return bad_request("Invalid header. Reason: Unsupported header name. Key: X-Forwarded-For") }
+    if path != TOKEN_PATH { return respond(404, TEXT, "Resource not found: $path.", "") }
+    let name = "X-metadata-token-ttl-seconds"
+    let given = r.header("x-metadata-token-ttl-seconds")
+    if given is .None { name = "X-aws-ec2-metadata-token-ttl-seconds"; given = r.header("x-aws-ec2-metadata-token-ttl-seconds") }
+    let .Some(text) = given else {
+        return bad_request("Token time to live value not found. Use `X-metadata-token-ttl-seconds` or `X-aws-ec2-metadata-token-ttl-seconds` header to specify the token's lifetime.")
+    }
+    let ttl = std.text.parse_u64(text) ?? 0
+    if ttl == 0 || ttl > MAX_TTL_S {
+        return bad_request("Invalid time to live value provided for token: $text. Please provide a value between 1 and $MAX_TTL_S.")
+    }
+    if s.issue(nonce, ttl, now_ms) is .Some(token) { respond(200, TEXT, token, "$name: $ttl\r\n") } else { bad_request("Failed to encrypt token.") }
+}
+
+/// A link-local IPv4 address in network order, or none for any other.
+pub fn link_local(text: str) -> Option<u32> {
+    let parts = std.text.split(text, ".")
+    if parts.len() != 4 { return .None }
+    let out: u32 = 0
+    for p in parts {
+        let v = std.text.parse_u64(p) ?? 256
+        if v > 255 { return .None }
+        out = (out << 8) | v.to_u32()
+    }
+    let third = (out >> 8) & 255
+    if out >> 16 != 0xa9fe || third == 0 || third == 255 { .None } else { .Some(out) }
+}

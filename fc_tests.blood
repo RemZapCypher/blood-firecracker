@@ -183,3 +183,111 @@ test "virtio status follows the one allowed path" {
     assert !t.is_active()
     assert t.write(m, 0x70, 4, 0) == .Reset
 }
+
+fn metadata() -> fc.mmds.Store fails { std.json.Bad, fc.mmds.Refused } {
+    let s = fc.mmds.Store { key: Vec.filled(32, 7), aad: "microvmid=t", v2: true }
+    s.put(r#"{"b": {"x": "one", "y": [1, {"z": true}]}, "a": 5, "a": "last"}"#)?
+    s
+}
+
+fn ask(s: fc.mmds.Store, method: str, path: str, headers: Vec<(str, str)>) -> str {
+    let nonce: Vec<u8> = Vec.filled(12, 1)
+    s.answer(fc.http.Request { method: method.clone(), path: path.clone(), body: "", headers: headers.clone() }, nonce, 1000)
+}
+
+fn puts(mut s: fc.mmds.Store, text: str) -> bool { try { s.put(text)?; true } catch { _ => false } }
+
+test "metadata is canonical and takes merge patches" {
+    let s = metadata()?
+    assert s.data == .Some(r#"{"a":"last","b":{"x":"one","y":[1,{"z":true}]}}"#)
+    s.patch(r#"{"b": {"x": null, "n": {"k": null, "j": 1}}, "c": null}"#)?
+    assert s.data == .Some(r#"{"a":"last","b":{"n":{"j":1},"y":[1,{"z":true}]}}"#)
+    s.limit = 10
+    assert !puts(mut s, r#"{"a":"too long for it"}"#)
+    assert !puts(mut s, "{")
+    let deep = ""
+    for _ in 0..20000 { deep.push("[") }
+    assert !puts(mut s, deep)
+}
+
+test "metadata tokens" {
+    let s = metadata()?
+    assert ask(s, "GET", "/a", []).starts_with("HTTP/1.1 401")
+    let reply = ask(s, "PUT", "/latest/api/token", [("x-metadata-token-ttl-seconds", "10")])
+    assert reply.contains("X-metadata-token-ttl-seconds: 10\r\n")
+    let token = std.text.split(reply, "\r\n\r\n")[1].clone()
+    assert s.accepts(token, 10999)
+    assert !s.accepts(token, 11000)
+    assert !s.accepts("AAAA${token[4..token.len()]}", 1000)
+    s.aad = "microvmid=other"
+    assert !s.accepts(token, 1000)
+    s.aad = "microvmid=t"
+    assert ask(s, "GET", "//b/", [("x-metadata-token", token.clone())]).ends_with("\r\n\r\nx\ny")
+    let json: Vec<(str, str)> = [("x-metadata-token", token.clone()), ("accept", "application/json")]
+    assert ask(s, "GET", "/b/y/1", json).ends_with(r#"{"z":true}"#)
+    assert ask(s, "GET", "/b/y/7", json).starts_with("HTTP/1.1 404")
+    assert ask(s, "GET", "/b/y", [("x-metadata-token", token)]).starts_with("HTTP/1.1 501")
+    assert ask(s, "PUT", "/latest/api/token", [("x-metadata-token-ttl-seconds", "21601")]).starts_with("HTTP/1.1 400")
+    assert ask(s, "PUT", "/latest/api/token", [("x-metadata-token-ttl-seconds", "10"), ("x-forwarded-for", "a")]).starts_with("HTTP/1.1 400")
+    assert ask(s, "POST", "/a", []).starts_with("HTTP/1.1 405")
+}
+
+/// A frame from the guest at 10.0.0.2:1234.
+fn segment(seq: u32, ack: u32, flags: u8, data: str) -> Vec<u8> {
+    let f: Vec<u8> = Vec.filled(54, 0)
+    f[6] = 2
+    f.put_u16_be(12, 0x0800)
+    f[14] = 0x45
+    f.put_u16_be(16, (40 + data.len()).to_u16())
+    f[23] = 6
+    f.put_u32_be(26, 0x0a000002)
+    f.put_u32_be(30, 0xa9fea9fe)
+    f.put_u16_be(34, 1234)
+    f.put_u16_be(36, 80)
+    f.put_u32_be(38, seq)
+    f.put_u32_be(42, ack)
+    f[46] = 0x50
+    f[47] = flags
+    f.put_u16_be(48, 60000)
+    f.push_str(data)
+    f
+}
+
+test "the metadata stack serves a request over tcp" {
+    let store = metadata()?
+    store.v2 = false
+    let nonce: Vec<u8> = Vec.filled(12, 0xff)
+    let s = fc.tcp.new(0xa9fea9fe)
+    assert !s.owns(segment(1, 0, 2, "")[0..33])
+    s.receive(segment(100, 0, 2, ""), store, nonce, 1)
+    let .Some(syn) = s.next_frame(1) else { fail std.NotFound {} }
+    assert syn[47] == 18
+    assert std.bytes.load_u32_be(syn, 42) == 101
+    let ours = std.bytes.load_u32_be(syn, 38).wrapping_add(1)
+    assert s.next_frame(2) is .None
+    // Unanswered, it goes out again.
+    let .Some(again) = s.next_frame(2000000000) else { fail std.NotFound {} }
+    assert again == syn
+    let request = "GET /a HTTP/1.1\r\n\r\n"
+    s.receive(segment(101, ours, 24, request[0..5]), store, nonce, 3)
+    let .Some(ack) = s.next_frame(3) else { fail std.NotFound {} }
+    assert ack[47] == 16 && ack.len() == 54
+    // The retransmission overlaps what has arrived.
+    s.receive(segment(101, ours, 24, request), store, nonce, 4)
+    let .Some(reply) = s.next_frame(4) else { fail std.NotFound {} }
+    let text = std.bytes.to_str(reply[54..reply.len()])?
+    assert text.starts_with("HTTP/1.1 200 OK") && text.ends_with("last")
+    assert std.bytes.load_u32_be(reply, 42) == 101 + request.len().to_u32()
+    // The guest closes; the service acknowledges, closes too, and forgets the connection.
+    let next = 101 + request.len().to_u32()
+    let done = ours.wrapping_add(text.len().to_u32())
+    s.receive(segment(next, done, 17, ""), store, nonce, 5)
+    let .Some(fin) = s.next_frame(5) else { fail std.NotFound {} }
+    assert fin[47] == 17
+    s.receive(segment(next + 1, done.wrapping_add(1), 16, ""), store, nonce, 6)
+    assert s.next_frame(2000000000) is .None
+    // A segment for no connection is refused.
+    s.receive(segment(9, 77, 16, ""), store, nonce, 7)
+    let .Some(rst) = s.next_frame(7) else { fail std.NotFound {} }
+    assert rst[47] == 4 && std.bytes.load_u32_be(rst, 38) == 77
+}

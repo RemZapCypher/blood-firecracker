@@ -75,6 +75,9 @@ pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply
             "PUT vsock" => c.set_vsock(j)?,
             "PUT entropy" => c.set_entropy(j)?,
             "PUT balloon" => c.set_balloon(j)?,
+            "PUT mmds" => { if id == "config" { c.set_mmds(j)? } else { c.edit_metadata(r.body, true)? } },
+            "PATCH mmds" => c.edit_metadata(r.body, false)?,
+            "GET mmds" => return read_mmds(c, c.metadata),
             "PUT actions" => {
                 let a = j.field("action_type")?.as_str()?
                 return fc.http.fault(if a == "SendCtrlAltDel" || a == "FlushMetrics" { POST_BOOT_ONLY } else { "unknown action $a" })
@@ -88,6 +91,11 @@ pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply
         std.json.Bad { .. } => malformed(),
         fc.sys.Error { what } => fc.http.fault(what),
     }
+}
+
+fn read_mmds(c: fc.config.Config, data: Option<str>) -> fc.http.Reply {
+    if c.mmds is .Some(m) { if m.host_get_off { return fc.http.fault("MMDS error: GET /mmds is disabled.") } }
+    fc.http.data(data ?? "null")
 }
 
 /// Checks the id in the path against the one in the body.
@@ -121,6 +129,20 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
             "PATCH drives" => { match_id(j, "drive_id", id)?; update_drive(vm, mut c, j, id)? },
             "PATCH network-interfaces" => { match_id(j, "iface_id", id)?; update_iface(vm, mut c, j, id)? },
             "PATCH balloon" => return update_balloon(vm, mut c, j, id)?,
+            "GET mmds" => return read_mmds(c, vm.devices.with { mut d => d.store.data.clone() }),
+            "PUT mmds" | "PATCH mmds" => {
+                if id == "config" { return fc.http.fault(PRE_BOOT_ONLY) }
+                let whole = r.method == "PUT"
+                return vm.devices.with { mut d =>
+                    try {
+                        if whole { d.store.put(r.body)? } else { d.store.patch(r.body)? }
+                        fc.http.ok()
+                    } catch {
+                        fc.mmds.Refused { why } => fc.http.fault("MMDS error: $why"),
+                        std.json.Bad { .. } => malformed(),
+                    }
+                }
+            },
             "GET balloon" => return if id == "statistics" { balloon_stats(vm) } else { unknown(r) },
             "PUT boot-source" | "PUT machine-config" | "PATCH machine-config" | "PUT drives" | "PUT network-interfaces"
                 | "PUT vsock" | "PUT entropy" | "PUT balloon" => return fc.http.fault(PRE_BOOT_ONLY),
@@ -263,6 +285,8 @@ fn watch_devices(mut d: fc.vmm.Devices, mut p: fc.sys.PollSet, mut taps: Vec<(u6
     for i in 0..d.nets.len() {
         if d.nets[i].wants_rx() { taps.push((i, p.add(d.nets[i].tap, fc.sys.POLLIN))) }
         if d.nets[i].rx_limiter.blocked || d.nets[i].tx_limiter.blocked { timeout = 5 }
+        for s in d.nets[i].mmds { if s.is_timing() { timeout = std.num.min(timeout, 100) } }
+        if d.nets[i].mmds_due(std.perf.now_ns()) { timeout = 0 }
     }
     for i in 0..d.vsocks.len() {
         d.vsocks[i].watch(mut p)
@@ -282,8 +306,8 @@ fn serve_devices(mut d: fc.vmm.Devices, p: fc.sys.PollSet, ready: Vec<u64>, m: f
         let irq = match d.slots[n].kind {
             .Block => d.blocks[i].limiter.blocked && d.blocks[i].process(m, now),
             .Net => {
-                let sent = d.nets[i].tx_limiter.blocked && d.nets[i].transmit(m, now)
-                let due = d.nets[i].rx_limiter.blocked
+                let sent = d.nets[i].tx_limiter.blocked && d.transmit(i, m, now)
+                let due = d.nets[i].rx_limiter.blocked || d.nets[i].mmds_due(now)
                 for r in ready { if r == i { due = true } }
                 let got = due && d.nets[i].receive(m, now)
                 sent || got

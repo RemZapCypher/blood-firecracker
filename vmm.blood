@@ -16,6 +16,7 @@ pub struct Devices {
     slots: Vec<Slot>,
     blocks: Vec<fc.block.Block>, nets: Vec<fc.net.Net>, balloons: Vec<fc.misc.Balloon>,
     vsocks: Vec<fc.vsock.Vsock>, rngs: Vec<fc.misc.Rng>,
+    store: fc.mmds.Store,
     /// The guest accepted or reset a device, or queued work, that changes what the event loop
     /// waits for.
     wake: bool = false,
@@ -81,10 +82,18 @@ fn attach_memory(vm: i32, m: fc.mem.GuestMemory) needs { fc.kvm.Kvm } fails { fc
     }
 }
 
+fn new_store(c: fc.config.Config) -> fc.mmds.Store needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let key = fc.sys.alloc(4096)?
+    if (fc.sys.Sys.getrandom(key.addr, 32, 0) ?? 0) != 32 { fail fc.sys.Error { what: "Failed to generate a key" } }
+    let s = fc.mmds.Store { data: c.metadata.clone(), limit: c.mmds_limit, key: key.sub(0, 32).to_vec(), aad: "microvmid=${c.id}" }
+    if c.mmds is .Some(x) { s.v2 = x.v2; s.imds_compat = x.imds_compat }
+    s
+}
+
 fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let d = Devices {
         uart: fc.serial.Uart.new(), keyboard: fc.serial.Keyboard.new(),
-        slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [],
+        slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [], store: new_store(c)?,
     }
     for x in c.drives {
         d.slots.push(Slot { kind: .Block, index: d.blocks.len() })
@@ -93,7 +102,7 @@ fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsafe } 
     for x in c.ifaces {
         d.slots.push(Slot { kind: .Net, index: d.nets.len() })
         let mac: Option<[u8; 6]> = if x.mac is .Some(m) { fc.config.parse_mac(m) } else { .None }
-        d.nets.push(fc.net.open(x.id, x.tap, mac, x.mtu, x.rx.limiter(), x.tx.limiter())?)
+        d.nets.push(fc.net.open(x.id, x.tap, mac, x.mtu, c.mmds_address(x.id), x.rx.limiter(), x.tx.limiter())?)
     }
     if c.balloon is .Some(b) {
         d.slots.push(Slot { kind: .Balloon, index: 0 })
@@ -351,6 +360,17 @@ fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, si
     }
 }
 
+/// Sends an interface's queued frames, and delivers the metadata service's answers to them.
+pub fn Devices.transmit(mut d: Devices, i: u64, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let store = std.mem.replace(mut d.store, fc.mmds.Store {})
+    let sent = d.nets[i].transmit(m, store, now)
+    d.store = move store
+    let got = d.nets[i].mmds_due(now) && d.nets[i].receive(m, now)
+    // The event loop runs the service's timers.
+    if got { d.wake = true }
+    sent || got
+}
+
 /// Serves queue `q` of a device; answers whether to interrupt the guest.
 pub fn Devices.notify(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, q: u64, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     let i = s.index
@@ -366,7 +386,7 @@ pub fn Devices.notify(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, q: u64, no
                 if d.nets[i].starved { d.nets[i].starved = false; d.wake = true }
                 return false
             }
-            let irq = d.nets[i].transmit(m, now)
+            let irq = d.transmit(i, m, now)
             if d.nets[i].tx_limiter.blocked { d.wake = true }
             irq
         },

@@ -18,9 +18,11 @@ pub struct Net {
     rx_limiter: fc.limiter.Limiter, tx_limiter: fc.limiter.Limiter,
     /// The receive queue lacks room for a whole frame: leave frames in the TAP until it has.
     starved: bool = false,
+    /// The metadata service: one stack when this interface may reach it, else none.
+    mmds: Vec<fc.tcp.Stack>,
 }
 
-pub fn open(id: str, tap_name: str, mac: Option<[u8; 6]>, mtu: Option<u64>, rx: fc.limiter.Limiter, tx: fc.limiter.Limiter) -> Net needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+pub fn open(id: str, tap_name: str, mac: Option<[u8; 6]>, mtu: Option<u64>, mmds: Option<u32>, rx: fc.limiter.Limiter, tx: fc.limiter.Limiter) -> Net needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     if tap_name.len() == 0 || tap_name.len() > 15 { fail fc.sys.Error { what: "invalid TAP name $tap_name" } }
     let fd = fc.sys.open("/dev/net/tun", fc.sys.O_RDWR | 2048)?
     // struct ifreq: IFF_TAP | IFF_NO_PI | IFF_VNET_HDR.
@@ -43,7 +45,10 @@ pub fn open(id: str, tap_name: str, mac: Option<[u8; 6]>, mtu: Option<u64>, rx: 
     }
     let t = fc.virtio.Transport.new(1, features, move config, 2)
     t.writable_to = 6
-    Net { t, id: id.clone(), tap: fd, iov: fc.sys.alloc(65536)?, rx_limiter: rx, tx_limiter: tx }
+    Net {
+        t, id: id.clone(), tap: fd, iov: fc.sys.alloc(65536)?, rx_limiter: rx, tx_limiter: tx,
+        mmds: if mmds is .Some(ip) { [fc.tcp.new(ip)] } else { [] },
+    }
 }
 
 /// Offers the TAP the offloads the guest accepted.
@@ -65,7 +70,7 @@ fn Net.put_iov(n: Net, i: u64, addr: u64, len: u64) needs { std.Unsafe } {
 }
 
 /// Sends every queued frame; answers whether to interrupt.
-pub fn Net.transmit(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+pub fn Net.transmit(mut n: Net, m: fc.mem.GuestMemory, store: fc.mmds.Store, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     if !n.t.is_active() { return false }
     let q = n.t.queues[TX]
     let served = false
@@ -76,7 +81,9 @@ pub fn Net.transmit(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs {
             let len = fc.virtio.total_len(w)
             let readable = true
             for s in c.segs { if s.write { readable = false } }
-            if readable && len > HEADER && len <= MAX_FRAME {
+            if readable && n.detour(w, store, now) {
+                // The metadata service took it.
+            } else if readable && len > HEADER && len <= MAX_FRAME {
                 if !n.tx_limiter.consume(len, now) { q.unpop(); break }
                 for i in 0..w.len() { n.put_iov(i, w[i].addr, w[i].len) }
                 // A TAP that is down or full drops the frame, as a wire would.
@@ -90,6 +97,48 @@ pub fn Net.transmit(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs {
     if served { n.t.mark_used() }
     if broken { n.t.break_down() }
     served || broken
+}
+
+/// Copies up to `max` bytes of a frame out of its buffers, past the virtio header.
+fn gather(w: [fc.sys.Raw], max: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let skip = HEADER
+    for r in w {
+        for i in std.num.min(skip, r.len)..r.len { if out.len() < max { out.push(r.get8(i)) } }
+        skip -= std.num.min(skip, r.len)
+    }
+    out
+}
+
+/// Gives the metadata service a frame addressed to it; answers whether it was.
+fn Net.detour(mut n: Net, w: [fc.sys.Raw], store: fc.mmds.Store, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let iov = n.iov
+    if n.mmds.len() == 0 { return false }
+    if !n.mmds[0].owns(gather(w, 42)) { return false }
+    let nonce = iov.sub(0, 12)
+    if (fc.sys.Sys.getrandom(nonce.addr, 12, 0) ?? 0) == 12 {
+        // Longer frames do not fit the service's receive window.
+        n.mmds[0].receive(gather(w, 4096), store, nonce.to_vec(), now)
+    }
+    true
+}
+
+/// Whether the metadata service has a frame for the guest.
+pub fn Net.mmds_due(n: Net, now: u64) -> bool {
+    n.mmds.len() > 0 && n.t.is_active() && !n.starved && n.mmds[0].is_due(now)
+}
+
+/// Spreads `b` over the buffers in the iovec list, after an empty virtio header.
+fn scatter(w: [fc.sys.Raw], b: [u8]) -> u64 needs { std.Unsafe } {
+    let at: u64 = 0
+    for r in w {
+        for i in 0..r.len {
+            if at == HEADER + b.len() { return at }
+            r.put8(i, if at < HEADER { 0 } else { b[at - HEADER] })
+            at += 1
+        }
+    }
+    at
 }
 
 /// Moves waiting frames from the TAP into the guest; answers whether to interrupt.
@@ -119,6 +168,7 @@ fn Net.receive_one(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
     let lens: Vec<u64> = []
     let room: u64 = 0
     let iovs: u64 = 0
+    let all: Vec<fc.sys.Raw> = []
     let header: Option<fc.sys.Raw> = .None
     while room < need && iovs < 1024 && (merge || heads.len() == 0) {
         let .Some(c) = q.pop(m)? else { break }
@@ -130,7 +180,7 @@ fn Net.receive_one(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
             fail fc.virtio.BrokenQueue {}
         }
         if heads.len() == 0 { header = .Some(w[0]) }
-        for r in w { n.put_iov(iovs, r.addr, r.len); iovs += 1 }
+        for r in w { n.put_iov(iovs, r.addr, r.len); all.push(r); iovs += 1 }
         heads.push(c.head)
         lens.push(len)
         room += len
@@ -139,13 +189,19 @@ fn Net.receive_one(mut n: Net, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
     n.starved = false
     // The size is unknown before the read, so a limited queue is charged one MTU up front.
     if !n.rx_limiter.consume(1514, now) { return false }
-    let got = fc.sys.Sys.readv(n.tap, n.iov.addr, iovs.to_i32()) ?? -1
-    if got <= HEADER.to_i64() { return false }
-    let left = got.to_u64()
+    let own: Option<Vec<u8>> = .None
+    if n.mmds.len() > 0 { own = n.mmds[0].next_frame(now) }
+    let got: u64 = 0
+    if own is .Some(frame) { got = scatter(all, frame) } else {
+        let r = fc.sys.Sys.readv(n.tap, n.iov.addr, iovs.to_i32()) ?? -1
+        if r > 0 { got = r.to_u64() }
+    }
+    if got <= HEADER { return false }
+    let left = got
     let used: u64 = 0
     while left > 0 && used < heads.len() { left -= std.num.min(left, lens[used]); used += 1 }
     if header is .Some(h) { h.put16(10, used.to_u16()) }
-    left = got.to_u64()
+    left = got
     let done = n.t.queues[RX]
     for i in 0..used {
         let part = std.num.min(left, lens[i])

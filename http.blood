@@ -5,7 +5,16 @@ const MAX_BODY: u64 = 51200
 const MAX_HEAD: u64 = 8192
 const MAX_CONNS: u64 = 10
 
-pub struct Request { method: str, path: str, body: str }
+pub struct Request {
+    method: str, path: str, body: str,
+    /// Lower-cased names, with their values.
+    headers: Vec<(str, str)> = [],
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for (n, v) in r.headers { if n == name { return .Some(v.clone()) } }
+    .None
+}
 
 pub enum Parsed {
     Incomplete,
@@ -29,6 +38,7 @@ pub fn parse(buf: [u8]) -> Parsed {
     if words.len() != 3 || (words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0") { return .Bad("Invalid HTTP request line.") }
     let length: u64 = 0
     let expects = false
+    let headers: Vec<(str, str)> = []
     for i in 1..lines.len() {
         let colon = std.text.find(lines[i], ":") ?? 0
         if colon == 0 { return .Bad("Invalid header.") }
@@ -40,10 +50,11 @@ pub fn parse(buf: [u8]) -> Parsed {
         }
         if name == "transfer-encoding" { return .Bad("Transfer-Encoding is not supported.") }
         if name == "expect" { expects = true }
+        headers.push((name, value))
     }
     if buf.len() < end + length { return if expects && buf.len() == end { .Expects } else { .Incomplete } }
     let .Some(body) = text(buf[end..end + length]) else { return .Bad("The body is not UTF-8.") }
-    .Ready(Request { method: words[0].clone(), path: words[1].clone(), body }, end + length)
+    .Ready(Request { method: words[0].clone(), path: words[1].clone(), body, headers }, end + length)
 }
 
 fn text(b: [u8]) -> Option<str> { try { .Some(std.bytes.to_str(b)?) } catch { std.Malformed { .. } => .None } }

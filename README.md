@@ -13,6 +13,7 @@ untrusted code: it has no jailer and no seccomp filter yet.
 - ACPI and MP tables, CPUID normalization for Intel hosts
 - Serial console, i8042 reset and Ctrl+Alt+Del
 - virtio-mmio block, network (TAP, with offloads), vsock, balloon with statistics, and entropy
+- The metadata service (MMDS), versions 1 and 2
 - Rate limiters on block, network and entropy
 - The API over a Unix socket: configuration, `InstanceStart`, pause and resume, `SendCtrlAltDel`, and
   updates to drives, network interfaces and the balloon
@@ -20,7 +21,7 @@ untrusted code: it has no jailer and no seccomp filter yet.
 
 ## Not ported yet
 
-pmem, memory hotplug, PCI and device hotplug, MMDS, CPU templates, logger and metrics, snapshots, the
+pmem, memory hotplug, PCI and device hotplug, CPU templates, logger and metrics, snapshots, the
 jailer, seccomp filters, gdb, vhost-user and io_uring block engines, and aarch64. Free page hinting and
 reporting are missing from the balloon. On AMD hosts only the common part of CPUID normalization
 applies. Guest-initiated I/O runs on the vCPU thread, not on a device thread.

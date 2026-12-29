@@ -15,7 +15,7 @@ api() { curl -s -m 10 --unix-socket "$T/api" -X "$1" "http://localhost$2" ${3:+-
 # run COMMAND: types it at the guest's shell and prints what it wrote.
 run() {
     local N; N=$(($(cat "$T/n" 2>/dev/null || echo 0) + 1)); echo $N > "$T/n"
-    echo "echo beg''in$N; $1; echo en''d$N" > "$T/in"
+    echo "echo beg''in$N; $1; echo; echo en''d$N" > "$T/in"
     for _ in $(seq 150); do grep -aq "^end$N" "$T/log" && break; sleep 0.1; done
     sed -n "/^begin$N/,/^end$N/p" "$T/log" | tr -d '\r' | sed '1d;$d'
 }
@@ -34,6 +34,8 @@ is "machine" "$(api PUT /machine-config '{"vcpu_count":2,"mem_size_mib":512}')" 
 is "root drive" "$(api PUT /drives/root "{\"drive_id\":\"root\",\"path_on_host\":\"$G/ubuntu-24.04.squashfs\",\"is_root_device\":true,\"is_read_only\":true}")" 204
 is "limited drive" "$(api PUT /drives/data "{\"drive_id\":\"data\",\"path_on_host\":\"$T/a.img\",\"is_root_device\":false,\"cache_type\":\"Writeback\",\"rate_limiter\":{\"bandwidth\":{\"size\":4194304,\"refill_time\":1000}}}")" 204
 is "network" "$(api PUT /network-interfaces/eth0 '{"iface_id":"eth0","host_dev_name":"tap0","guest_mac":"06:00:AC:10:00:02","mtu":1400}')" 204
+is "metadata config" "$(api PUT /mmds/config '{"version":"V2","network_interfaces":["eth0"]}')" 204
+is "metadata" "$(api PUT /mmds '{"meta":{"id":"vm-1","long":"'"$(head -c 9000 /dev/zero | tr '\0' x)"'"}}')" 204
 is "vsock" "$(api PUT /vsock "{\"guest_cid\":3,\"uds_path\":\"$T/v\"}")" 204
 is "entropy" "$(api PUT /entropy '{}')" 204
 is "balloon" "$(api PUT /balloon '{"amount_mib":0,"deflate_on_oom":true,"stats_polling_interval_s":1}')" 204
@@ -45,6 +47,14 @@ is "vCPUs" "$(run nproc)" 2
 is "MTU reaches the guest" "$(run 'cat /sys/class/net/eth0/mtu')" 1400
 is "host pings guest" "$(ping -c 3 -i 0.2 -W 2 172.16.0.2 | grep -c 'bytes from')" 3
 is "entropy device" "$(run 'cat /sys/class/misc/hw_random/rng_current; head -c 100000 /dev/hwrng | wc -c')" $'virtio_rng.*\n100000'
+
+M=http://169.254.169.254
+run "ip route add 169.254.169.254 dev eth0; curl -s -m 5 -X PUT $M/latest/api/token -H 'X-metadata-token-ttl-seconds: 60' > /tmp/t" > /dev/null
+is "metadata needs a token" "$(run "curl -s -m 5 -o /dev/null -w '%{http_code}' $M/meta/id")" 401
+is "metadata with a token" "$(run "curl -s -m 5 -H \"X-metadata-token: \$(cat /tmp/t)\" $M/meta/id")" vm-1
+is "a long metadata value" "$(run "curl -s -m 5 -H \"X-metadata-token: \$(cat /tmp/t)\" $M/meta/long | wc -c")" 9000
+is "patch metadata" "$(api PATCH /mmds '{"meta":{"id":"vm-2"}}')" 204
+is "20 parallel metadata reads" "$(run "for i in \$(seq 20); do echo \$(curl -s -m 5 -H \"X-metadata-token: \$(cat /tmp/t)\" $M/meta/id) & done | sort | uniq -c | xargs")" "20 vm-2"
 
 iperf3 -s -1 -J > "$T/iperf1" 2>&1 & SERVER=$!
 run 'iperf3 -c 172.16.0.1 -t 2 > /dev/null; echo $?' > "$T/up"; wait $SERVER

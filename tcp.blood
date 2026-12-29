@@ -1,0 +1,338 @@
+/// The guest-facing network stack of the metadata service, from `vmm/src/dumbo` and `mmds/ns.rs`:
+/// ARP replies and a small passive TCP endpoint that speaks HTTP. It is a pure state machine.
+/// Frames for the service's address go in through `receive`, and answers come out of `next_frame`.
+namespace fc.tcp
+
+const MAC: [u8; 6] = [6, 1, 0x23, 0x45, 0x67, 1]
+const PORT: u16 = 80
+const MAX_CONNS: u64 = 30
+const MAX_RESETS: u64 = 100
+const RECV_MAX: u64 = 2500
+const RTO_NS: u64 = 1200000000
+const MAX_RETRIES: u32 = 15
+/// How long a connection may be silent before a new one may take its place.
+const IDLE_NS: u64 = 40000000000
+
+const FIN: u8 = 1
+const SYN: u8 = 2
+const RST: u8 = 4
+const PSH: u8 = 8
+const ACK: u8 = 16
+
+struct Conn {
+    ip: u32, port: u16,
+    /// The next byte expected from the guest, and the oldest and next of ours.
+    rcv: u32, una: u32, nxt: u32,
+    window: u32, mss: u64,
+    established: bool = false,
+    input: Vec<u8>,
+    /// Response bytes from `una` on: in flight first, then unsent.
+    output: Vec<u8>,
+    owes_ack: bool = false,
+    /// The guest sent FIN; we send ours once `output` is acknowledged as sent.
+    closing: bool = false, fin_sent: bool = false,
+    /// The request stream made no sense; its remaining bytes are dropped.
+    rejected: bool = false,
+    retry_at: u64 = 0, retries: u32 = 0, seen: u64,
+}
+
+@derive(Copy)
+struct Reset { ip: u32, port: u16, seq: u32, ack: u32, flags: u8 }
+
+pub struct Stack {
+    ip: u32,
+    guest_mac: [u8; 6] = [0; 6],
+    /// Who asked for our MAC address.
+    arp_from: Option<u32> = .None,
+    conns: Vec<Conn>, resets: Vec<Reset>,
+}
+
+pub fn new(ip: u32) -> Stack { Stack { ip, conns: [], resets: [] } }
+
+fn be16(b: [u8], at: u64) -> u16 { std.bytes.load_u16_be(b, at) }
+fn be32(b: [u8], at: u64) -> u32 { std.bytes.load_u32_be(b, at) }
+
+/// Whether `a` comes before `b` in sequence space.
+fn before(a: u32, b: u32) -> bool { a != b && b.wrapping_sub(a) < 0x80000000 }
+
+/// Whether a frame is for this stack: ARP for its address, or IPv4 to it. `f` may be only the
+/// start of the frame.
+pub fn Stack.owns(s: Stack, f: [u8]) -> bool {
+    if f.len() < 34 { return false }
+    match be16(f, 12) {
+        0x0806 => f.len() >= 42 && be32(f, 38) == s.ip,
+        0x0800 => be32(f, 30) == s.ip,
+        _ => false,
+    }
+}
+
+/// Takes a frame `owns` accepted.
+pub fn Stack.receive(mut s: Stack, f: [u8], store: fc.mmds.Store, nonce: [u8], now: u64) {
+    if !s.owns(f) { return }
+    if be16(f, 12) == 0x0806 {
+        // An Ethernet/IPv4 request.
+        if be32(f, 14) != 0x00010800 || be32(f, 18) != 0x06040001 { return }
+        for i in 0..6 { s.guest_mac[i] = f[22 + i] }
+        s.arp_from = .Some(be32(f, 28))
+        return
+    }
+    let ihl = (f[14] & 15).to_u64() * 4
+    let total = be16(f, 16).to_u64()
+    let fragment = be16(f, 20) & 0x3fff != 0
+    if f[14] >> 4 != 4 || ihl < 20 || total < ihl + 20 || f.len() < 14 + total || fragment || f[23] != 6 { return }
+    let t = f[14 + ihl..14 + total]
+    let offset = (t[12] >> 4).to_u64() * 4
+    if offset < 20 || offset > t.len() { return }
+    for i in 0..6 { s.guest_mac[i] = f[6 + i] }
+    s.segment(be32(f, 26), t, offset, store, nonce, now)
+}
+
+fn Stack.refuse(mut s: Stack, ip: u32, t: [u8], len: u32) {
+    if s.resets.len() >= MAX_RESETS || t[13] & RST != 0 { return }
+    let r = Reset { ip, port: be16(t, 0), seq: 0, ack: be32(t, 4).wrapping_add(len), flags: RST | ACK }
+    if t[13] & ACK != 0 { r = Reset { ip, port: be16(t, 0), seq: be32(t, 8), ack: 0, flags: RST } }
+    s.resets.push(r)
+}
+
+fn Stack.segment(mut s: Stack, ip: u32, t: [u8], offset: u64, store: fc.mmds.Store, nonce: [u8], now: u64) {
+    let port = be16(t, 0)
+    let flags = t[13]
+    let data = t[offset..t.len()]
+    let extra: u32 = (if flags & SYN != 0 { 1 } else { 0 }) + (if flags & FIN != 0 { 1 } else { 0 })
+    let len = data.len().to_u32() + extra
+    if be16(t, 2) != PORT { s.refuse(ip, t, len); return }
+    let at = s.conns.len()
+    for i in 0..s.conns.len() { if s.conns[i].ip == ip && s.conns[i].port == port { at = i } }
+    if at == s.conns.len() {
+        if flags & (SYN | ACK | RST) != SYN { s.refuse(ip, t, len); return }
+        if at >= MAX_CONNS {
+            // Replace the first connection that has gone quiet, if any has.
+            for i in 0..s.conns.len() { if now > s.conns[i].seen + IDLE_NS { at = i } }
+            if at == s.conns.len() { s.refuse(ip, t, len); return }
+            s.remove(at)
+        }
+        // The first sequence number comes from the caller's random bytes.
+        let iss = be32(nonce, 0)
+        s.conns.push(Conn {
+            ip, port, rcv: be32(t, 4).wrapping_add(1), una: iss, nxt: iss, window: be16(t, 14).to_u32(),
+            mss: mss_of(t[20..offset]), input: [], output: [], seen: now,
+        })
+        return
+    }
+    if flags & RST != 0 { if be32(t, 4) == s.conns[at].rcv { s.remove(at) }; return }
+    if flags & SYN != 0 {
+        // A repeat of the SYN that opened this connection gets the same answer again.
+        if be32(t, 4).wrapping_add(1) == s.conns[at].rcv && !s.conns[at].established { s.conns[at].nxt = s.conns[at].una }
+        else { s.conns[at].owes_ack = true }
+        return
+    }
+    if flags & ACK == 0 { return }
+    if !s.conns[at].accept(t, data, flags, now) { s.remove(at); s.refuse(ip, t, len); return }
+    s.conns[at].serve(store, nonce, now)
+    if s.conns[at].is_done() { s.remove(at) }
+}
+
+fn Stack.remove(mut s: Stack, i: u64) {
+    let last = s.conns.len() - 1
+    if i != last { s.conns.swap(i, last) }
+    s.conns.truncate(last)
+}
+
+/// The peer's segment size limit, from its SYN options.
+fn mss_of(options: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 1 < options.len() && options[i] != 0 {
+        if options[i] == 1 { i += 1; continue }
+        let n = options[i + 1].to_u64()
+        if n < 2 || i + n > options.len() { break }
+        if options[i] == 2 && n == 4 { return std.num.max(100, std.num.min(1460, be16(options, i + 2).to_u64())) }
+        i += n
+    }
+    536
+}
+
+/// Takes one segment's acknowledgement, data and FIN; answers false when the connection must be
+/// reset.
+fn Conn.accept(mut c: Conn, t: [u8], data: [u8], flags: u8, now: u64) -> bool {
+    c.seen = now
+    let ack = be32(t, 8)
+    if before(c.nxt, ack) { return false }
+    if before(c.una, ack) {
+        let n = ack.wrapping_sub(c.una).to_u64()
+        if !c.established { c.established = true; n -= 1 }
+        c.output.consume(std.num.min(n, c.output.len()))
+        c.una = ack
+        c.retries = 0
+        c.retry_at = now + RTO_NS
+    }
+    if !c.established { return true }
+    c.window = be16(t, 14).to_u32()
+    let seq = be32(t, 4)
+    let fin = flags & FIN != 0
+    if data.len() == 0 && !fin { return true }
+    c.owes_ack = true
+    // Skip what already arrived; what lies ahead of a gap is sent again by the guest.
+    let skip = c.rcv.wrapping_sub(seq).to_u64()
+    if skip > data.len() || c.closing { return true }
+    let fresh = data[skip..data.len()]
+    if c.rejected { c.rcv = c.rcv.wrapping_add(fresh.len().to_u32()) } else {
+        let take = std.num.min(fresh.len(), RECV_MAX - c.input.len())
+        c.input.push_bytes(fresh[0..take])
+        c.rcv = c.rcv.wrapping_add(take.to_u32())
+        if take < fresh.len() { return true }
+    }
+    if fin { c.rcv = c.rcv.wrapping_add(1); c.closing = true }
+    true
+}
+
+/// Answers the requests that have fully arrived, one response at a time.
+fn Conn.serve(mut c: Conn, store: fc.mmds.Store, nonce: [u8], now: u64) {
+    if c.output.len() > 0 || c.rejected { return }
+    match fc.http.parse(c.input) {
+        .Ready(r, used) => {
+            c.input.consume(used)
+            c.output.push_str(store.answer(r, nonce, now / 1000000))
+        },
+        .Bad(why) => c.reject(why),
+        .Expects => {},
+        .Incomplete => { if c.input.len() >= RECV_MAX { c.reject("Request too large.") } },
+    }
+}
+
+fn Conn.reject(mut c: Conn, why: str) {
+    c.output.push_str(fc.mmds.bad_request(why))
+    c.rejected = true
+    c.closing = true
+    c.input.clear()
+}
+
+fn Conn.is_done(c: Conn) -> bool { c.closing && c.fin_sent && c.una == c.nxt }
+
+/// Whether `next_frame` may have something at `now`.
+pub fn Stack.is_due(s: Stack, now: u64) -> bool {
+    if s.arp_from is .Some(_) || s.resets.len() > 0 { return true }
+    for c in s.conns { if c.wants(now) { return true } }
+    false
+}
+
+/// Whether a retransmission timer is running.
+pub fn Stack.is_timing(s: Stack) -> bool {
+    for c in s.conns { if c.una != c.nxt { return true } }
+    false
+}
+
+fn Conn.in_flight(c: Conn) -> u64 { c.nxt.wrapping_sub(c.una).to_u64() }
+
+fn Conn.sendable(c: Conn) -> u64 {
+    if !c.established || c.fin_sent { return 0 }
+    let sent = c.in_flight()
+    let room = c.window.to_u64() - std.num.min(c.window.to_u64(), sent)
+    std.num.min(std.num.min(c.output.len() - sent, room), c.mss)
+}
+
+fn Conn.wants(c: Conn, now: u64) -> bool {
+    let sent = c.in_flight()
+    if sent > 0 && now >= c.retry_at { return true }
+    if !c.established { return sent == 0 }
+    c.owes_ack || c.sendable() > 0 || (c.closing && !c.fin_sent && sent == c.output.len())
+}
+
+/// Builds the next frame to the guest, no longer than an Ethernet frame.
+pub fn Stack.next_frame(mut s: Stack, now: u64) -> Option<Vec<u8>> {
+    if s.arp_from is .Some(ip) { s.arp_from = .None; return .Some(s.arp_reply(ip)) }
+    if s.resets.len() > 0 {
+        let r = s.resets[s.resets.len() - 1]
+        s.resets.truncate(s.resets.len() - 1)
+        return .Some(s.frame(r.ip, r.port, r.seq, r.ack, r.flags, 0, []))
+    }
+    for i in 0..s.conns.len() {
+        if !s.conns[i].wants(now) { continue }
+        if s.conns[i].in_flight() > 0 && now >= s.conns[i].retry_at {
+            s.conns[i].retries += 1
+            if s.conns[i].retries > MAX_RETRIES {
+                let f = s.frame(s.conns[i].ip, s.conns[i].port, s.conns[i].nxt, s.conns[i].rcv, RST | ACK, 0, [])
+                s.remove(i)
+                return .Some(f)
+            }
+            // Go back to the oldest unacknowledged byte.
+            s.conns[i].nxt = s.conns[i].una
+            s.conns[i].fin_sent = false
+        }
+        if s.conns[i].in_flight() == 0 { s.conns[i].retry_at = now + RTO_NS }
+        let (seq, flags, from, n) = s.conns[i].advance()
+        let room = (RECV_MAX - s.conns[i].input.len()).to_u16()
+        return .Some(s.frame(s.conns[i].ip, s.conns[i].port, seq, s.conns[i].rcv, flags, room, s.conns[i].output[from..from + n]))
+    }
+    .None
+}
+
+/// Chooses the next segment and counts it as sent: its sequence number, flags, and the range of
+/// `output` it carries.
+fn Conn.advance(mut c: Conn) -> (u32, u8, u64, u64) {
+    let seq = c.nxt
+    c.owes_ack = false
+    if !c.established { c.nxt = c.una.wrapping_add(1); return (seq, SYN | ACK, 0, 0) }
+    let from = std.num.min(c.in_flight(), c.output.len())
+    let n = c.sendable()
+    c.nxt = c.nxt.wrapping_add(n.to_u32())
+    let flags = ACK | (if n > 0 { PSH } else { 0 })
+    if c.closing && !c.fin_sent && c.in_flight() == c.output.len() {
+        c.fin_sent = true
+        c.nxt = c.nxt.wrapping_add(1)
+        flags |= FIN
+    }
+    (seq, flags, from, n)
+}
+
+fn Stack.ethernet(s: Stack, kind: u16) -> Vec<u8> {
+    let f: Vec<u8> = Vec.with_capacity(1514)
+    f.push_bytes(s.guest_mac)
+    f.push_bytes(MAC)
+    f.push_u16_be(kind)
+    f
+}
+
+fn Stack.arp_reply(s: Stack, to: u32) -> Vec<u8> {
+    let f = s.ethernet(0x0806)
+    f.push_u32_be(0x00010800)
+    f.push_u32_be(0x06040002)
+    f.push_bytes(MAC)
+    f.push_u32_be(s.ip)
+    f.push_bytes(s.guest_mac)
+    f.push_u32_be(to)
+    f
+}
+
+/// Adds the 16-bit words of `b` to a ones' complement sum.
+fn sum(b: [u8], start: u32) -> u32 {
+    let s = start
+    for i in 0..b.len() { s += if i % 2 == 0 { b[i].to_u32() << 8 } else { b[i].to_u32() } }
+    while s > 0xffff { s = (s & 0xffff) + (s >> 16) }
+    s
+}
+
+fn Stack.frame(s: Stack, ip: u32, port: u16, seq: u32, ack: u32, flags: u8, window: u16, data: [u8]) -> Vec<u8> {
+    let f = s.ethernet(0x0800)
+    let options: u64 = if flags & SYN != 0 { 4 } else { 0 }
+    let tcp_len = 20 + options + data.len()
+    f.push_u32_be(0x45000000 + 20 + tcp_len.to_u32())
+    f.push_u32_be(0x00004000) // don't fragment
+    f.push_u32_be(0x01060000) // time to live 1, TCP
+    f.push_u32_be(s.ip)
+    f.push_u32_be(ip)
+    let c = 0xffff - sum(f[14..34], 0)
+    f.put_u16_be(24, c.to_u16())
+    f.push_u16_be(PORT)
+    f.push_u16_be(port)
+    f.push_u32_be(seq)
+    f.push_u32_be(ack)
+    f.push(((20 + options) * 4).to_u8())
+    f.push(flags)
+    f.push_u16_be(window)
+    f.push_u32_be(0)
+    if options > 0 { f.push_u32_be(0x02040000 + 1460) }
+    f.push_bytes(data)
+    let t = 0xffff - sum(f[26..f.len()], 6 + tcp_len.to_u32())
+    f.put_u16_be(50, t.to_u16())
+    f
+}
