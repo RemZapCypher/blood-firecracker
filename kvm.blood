@@ -10,6 +10,7 @@ pub const CREATE_VCPU: u64 = 0xAE41
 pub const SET_USER_MEMORY_REGION: u64 = 0x4020AE46
 pub const SET_TSS_ADDR: u64 = 0xAE47
 pub const IRQFD: u64 = 0x4020AE76
+pub const SIGNAL_MSI: u64 = 0x4020AEA5
 pub const CREATE_IRQCHIP: u64 = 0xAE60
 pub const IRQ_LINE: u64 = 0x4008AE61
 pub const CREATE_PIT2: u64 = 0x4040AE77
@@ -83,11 +84,16 @@ pub struct MemoryRegion { slot: u32, flags: u32 = 0, gpa: u64, size: u64, host: 
 @repr(C) @derive(Copy)
 pub struct IrqLevel { irq: u32, level: u32 }
 
+/// `struct kvm_msi`, 32 bytes.
+@repr(C) @derive(Copy)
+pub struct Msi { lo: u32, hi: u32, data: u32, flags: u32 = 0, devid: u32 = 0, p0: u32 = 0, p1: u32 = 0, p2: u32 = 0 }
+
 /// The ioctls that take a typed struct; the rest go through `fc.sys.ioctl`.
 pub shareable extern service Kvm {
     fn set_regs(fd: i32, req: u64, ...mut v: Regs) -> i32 fails { std.os.Errno } = "ioctl"
     fn sregs(fd: i32, req: u64, ...mut v: Sregs) -> i32 fails { std.os.Errno } = "ioctl"
     fn memory_region(fd: i32, req: u64, ...mut v: MemoryRegion) -> i32 fails { std.os.Errno } = "ioctl"
+    fn signal_msi(fd: i32, req: u64, ...mut v: Msi) -> i32 fails { std.os.Errno } = "ioctl"
     fn irq_line(fd: i32, req: u64, ...mut v: IrqLevel) -> i32 fails { std.os.Errno } = "ioctl"
 }
 
@@ -97,4 +103,10 @@ pub fn pulse(vm: i32, gsi: u32) needs { Kvm } {
         let line = IrqLevel { irq: gsi, level: 1 - level.to_u32() }
         let _ = Kvm.irq_line(vm, IRQ_LINE, mut line) ?? -1
     }
+}
+
+/// Delivers a message-signalled interrupt.
+pub fn message(vm: i32, m: fc.pci.Message) needs { Kvm } {
+    let v = Msi { lo: m.addr.to_u32(), hi: (m.addr >> 32).to_u32(), data: m.data }
+    let _ = Kvm.signal_msi(vm, SIGNAL_MSI, mut v) ?? -1
 }

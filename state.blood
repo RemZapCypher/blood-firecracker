@@ -2,7 +2,7 @@
 /// blobs between a magic number and a CRC-64. It is this program's own format, not Firecracker's.
 namespace fc.state
 
-const MAGIC: u64 = 0x32504e53424c4246 // "FBLBSNP2"
+const MAGIC: u64 = 0x33504e53424c4246 // "FBLBSNP3"
 
 pub struct Reader { data: Vec<u8>, at: u64 }
 

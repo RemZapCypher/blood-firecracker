@@ -261,6 +261,13 @@ pub fn new_event() -> i32 needs { Sys } fails { Error } {
     try { Sys.eventfd(0, 0x80800)? } catch { std.os.Errno { .. } => fail Error { what: "cannot create an eventfd" } }
 }
 
+/// Takes what was signalled; answers whether anything was.
+pub fn drain_event(fd: i32) -> bool needs { Sys, std.Unsafe } {
+    let b = alloc(4096) ?? { return false }
+    defer { let _ = Sys.munmap(b.addr, b.len) ?? -1 }
+    (Sys.read(fd, b.addr, 8) ?? 0) == 8
+}
+
 pub fn signal_event(fd: i32) needs { Sys } { let _ = Sys.write(fd, [1, 0, 0, 0, 0, 0, 0, 0]) ?? -1 }
 
 /// Fills a `sockaddr_un` for `path`.

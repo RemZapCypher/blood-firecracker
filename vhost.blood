@@ -10,6 +10,7 @@ const SET_MEM_TABLE: u32 = 5
 const SET_VRING_NUM: u32 = 8
 const SET_VRING_ADDR: u32 = 9
 const SET_VRING_BASE: u32 = 10
+const GET_VRING_BASE: u32 = 11
 const SET_VRING_KICK: u32 = 12
 const SET_VRING_CALL: u32 = 13
 const GET_PROTOCOL_FEATURES: u32 = 15
@@ -27,6 +28,9 @@ pub struct Vhost {
     kick: i32, call: i32,
     /// The features the two processes agreed on.
     agreed: u64,
+    /// The event loop passes on the other process's interrupts, for a transport KVM cannot raise
+    /// them on by itself.
+    relayed: bool,
     /// The other process has the queue.
     started: bool = false,
 }
@@ -69,8 +73,9 @@ fn get_config(sock: i32) -> Vec<u8> needs { fc.sys.Sys, std.Unsafe } fails { fc.
     r[12..12 + CONFIG_SIZE].to_vec()
 }
 
-/// Connects to the process behind `path`, which then serves a disk whose interrupt line is `gsi`.
-pub fn open(vm: i32, gsi: u32, id: str, path: str, writeback: bool) -> Vhost needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+/// Connects to the process behind `path`, which then serves a disk whose interrupt line is `gsi`, if
+/// it has a line of its own.
+pub fn open(vm: i32, gsi: Option<u32>, id: str, path: str, writeback: bool) -> Vhost needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let start = std.perf.now_ns()
     let sock = fc.sys.unix_connect(path)?
     let _ = talk(sock, SET_OWNER, [], [], 0)?
@@ -86,15 +91,17 @@ pub fn open(vm: i32, gsi: u32, id: str, path: str, writeback: bool) -> Vhost nee
     }
     let kick = fc.sys.new_event()?
     let call = fc.sys.new_event()?
-    // struct kvm_irqfd: the other process raises the interrupt by itself.
-    let b = fc.sys.alloc(4096)?
-    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
-    b.put32(0, call.to_u32())
-    b.put32(4, gsi)
-    let _ = fc.sys.ioctl(vm, fc.kvm.IRQFD, b.addr, "cannot connect an interrupt to an eventfd")?
+    if gsi is .Some(line) {
+        // struct kvm_irqfd: the other process raises the interrupt by itself.
+        let b = fc.sys.alloc(4096)?
+        defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+        b.put32(0, call.to_u32())
+        b.put32(4, line)
+        let _ = fc.sys.ioctl(vm, fc.kvm.IRQFD, b.addr, "cannot connect an interrupt to an eventfd")?
+    }
     let t = fc.virtio.Transport.new(2, agreed & (std.u64.MAX ^ (1 << F_PROTOCOL)), move config, 1)
-    t.outside = true
-    let v = Vhost { counts: fc.metrics.new(fc.metrics.VHOST_USER), t, id: id.clone(), sock, kick, call, agreed }
+    t.outside = gsi is .Some(_)
+    let v = Vhost { counts: fc.metrics.new(fc.metrics.VHOST_USER), t, id: id.clone(), sock, kick, call, agreed, relayed: gsi is .None }
     v.counts.set("init_time_us", (std.perf.now_ns() - start) / 1000)
     v
 }
@@ -128,6 +135,25 @@ pub fn Vhost.activate(mut v: Vhost, m: fc.mem.GuestMemory) needs { fc.sys.Sys, s
     if v.agreed & (1 << F_PROTOCOL) != 0 { let _ = talk(v.sock, SET_VRING_ENABLE, state(0, 1), [], 0)? }
     v.counts.set("activate_time_us", (std.perf.now_ns() - start) / 1000)
 }
+
+/// The driver reset the device: takes the queue back. If the other process will not give it, the
+/// device is of no more use.
+pub fn Vhost.reset(mut v: Vhost) needs { fc.sys.Sys, std.Unsafe } {
+    if !v.started { return }
+    try { let _ = talk(v.sock, GET_VRING_BASE, state(0, 0), [], 8)?; v.started = false } catch {
+        fc.sys.Error { .. } => { v.t.status = fc.virtio.FAILED },
+    }
+}
+
+/// Whether the other process has used buffers since the last call; for the event loop.
+pub fn Vhost.relay(mut v: Vhost) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    if !v.relayed || !v.t.is_active() || !fc.sys.drain_event(v.call) { return false }
+    v.t.irq_status |= 1
+    v.t.queues[0].due = true
+    true
+}
+
+pub fn Vhost.close(v: Vhost) needs { fc.sys.Sys } { for fd in [v.sock, v.kick, v.call] { let _ = fc.sys.Sys.close(fd) ?? -1 } }
 
 /// Reads the disk's configuration again; the caller interrupts the guest.
 pub fn Vhost.refresh(mut v: Vhost) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {

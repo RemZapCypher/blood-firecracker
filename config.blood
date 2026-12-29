@@ -21,7 +21,10 @@ pub struct Drive { id: str, path: str, root: bool, read_only: bool, partuuid: Op
 pub struct Iface { id: str, tap: str, mac: Option<str>, mtu: Option<u64>, rx: Rates, tx: Rates }
 pub struct VsockConfig { cid: u64, path: str }
 pub struct BalloonConfig { amount_mib: u64, deflate_on_oom: bool, interval_s: u64, hinting: bool = false, reporting: bool = false }
-pub struct PmemConfig { id: str, path: str, root: bool, read_only: bool, rates: Rates }
+pub struct PmemConfig { id: str, path: str, root: bool, read_only: bool, rates: Rates,
+    /// Its guest address, KVM memory slot and size when a snapshot was taken.
+    at: Option<(u64, u32, u64)> = .None,
+}
 @derive(Copy)
 pub struct HotplugConfig { total_mib: u64, block_mib: u64, slot_mib: u64 }
 
@@ -38,6 +41,8 @@ pub struct Config {
     hotplug: Option<HotplugConfig> = .None,
     balloon: Option<BalloonConfig> = .None,
     entropy: Option<Rates> = .None,
+    /// Devices sit on a PCI bus, which has this many ports to hot-plug more behind.
+    pci: bool = false, ports: u64 = 0,
     mmds: Option<fc.mmds.MmdsConfig> = .None,
     /// The metadata to start with, as JSON.
     metadata: Option<str> = .None,
@@ -87,8 +92,9 @@ fn is_id(id: str) -> bool {
 }
 
 /// Reads a whole `--config-file`.
-pub fn parse(text: str, id: str) -> Config needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+pub fn parse(text: str, id: str, pci: bool) -> Config needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let out = new(id)
+    out.pci = pci
     out.load(text)?
     out
 }
@@ -275,7 +281,13 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
         template = .Some(if v == "None" { "" } else { v })
         given = true
     }
-    if j.u64_or("pcie_hotplug_ports", 0)? != 0 { fail invalid("pcie_hotplug_ports is not supported yet") }
+    let ports = if whole { 0 } else { c.ports }
+    if j.opt_u64("pcie_hotplug_ports")? is .Some(n) {
+        if n > fc.pci.MAX_ON_ROOT { fail invalid("Machine config error: The number of PCIe hot-plug ports must be at most ${fc.pci.MAX_ON_ROOT}.") }
+        if n > 0 && !c.pci { fail invalid("Machine config error: PCIe hot-plug ports require `--enable-pci`.") }
+        ports = n
+        given = true
+    }
     let backend = c.mem_backend.clone()
     if whole || is_null(j, "mem_backend")? { backend = .None; given = true }
     if j.opt_field("mem_backend")? is .Some(b) {
@@ -298,6 +310,7 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
         if d.queues_given && d.queues > vcpus { fail invalid("Machine config error: Invalid queue count ${d.queues} for device ${d.id}; cannot exceed the configured vCPU count $vcpus.") }
     }
     c.vcpus = vcpus
+    c.ports = ports
     c.mem_mib = mem
     c.smt = smt
     c.track_dirty = track
@@ -408,11 +421,25 @@ pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
     }
     let root = d.root
     if at < c.drives.len() { c.drives[at] = move d } else {
-        if c.device_count() >= 17 { fail invalid("too many devices: at most 17") }
+        c.check_room()?
         c.drives.push(move d)
     }
     // The root drive goes first, so that the guest calls it vda.
     if root { while at > 0 { c.drives.swap(at, at - 1); at -= 1 } }
+}
+
+/// Takes out a device the guest no longer has; `what` is its section.
+pub fn Config.forget(mut c: Config, what: str, id: str) {
+    for i in 0..c.drives.len() { if what == "drives" && c.drives[i].id == id { let _ = try c.drives.remove(i); return } }
+    for i in 0..c.ifaces.len() { if what == "network-interfaces" && c.ifaces[i].id == id { let _ = try c.ifaces.remove(i); return } }
+    for i in 0..c.pmems.len() { if what == "pmem" && c.pmems[i].id == id { let _ = try c.pmems.remove(i); return } }
+}
+
+/// Refuses one device more than the transport takes. Hot-plugged ones do not count against the
+/// PCI root bus, so that is checked when it is built.
+fn Config.check_room(c: Config) fails { fc.sys.Error } {
+    let most: u64 = if c.pci { 2 * fc.pci.MAX_ON_ROOT } else { 17 }
+    if c.device_count() >= most { fail invalid("too many devices: at most $most") }
 }
 
 pub fn Config.has_vhost(c: Config) -> bool {
@@ -469,7 +496,7 @@ pub fn Config.put_iface(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
         }
     }
     for i in 0..c.ifaces.len() { if c.ifaces[i].id == n.id { c.ifaces[i] = move n; return } }
-    if c.device_count() >= 17 { fail invalid("too many devices: at most 17") }
+    c.check_room()?
     c.ifaces.push(move n)
 }
 
@@ -507,7 +534,7 @@ pub fn Config.put_pmem(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, 
         for o in c.pmems { if o.root && o.id != p.id { fail invalid("Pmem config error: A root pmem device already exist") } }
     }
     for i in 0..c.pmems.len() { if c.pmems[i].id == p.id { c.pmems[i] = move p; return } }
-    if c.device_count() >= 17 { fail invalid("too many devices: at most 17") }
+    c.check_room()?
     c.pmems.push(move p)
 }
 
@@ -539,7 +566,7 @@ pub fn Config.hot_slot(c: Config) -> u64 { if c.hotplug is .Some(h) { h.slot_mib
 /// The full kernel command line.
 pub fn Config.cmdline(c: Config, root_read_only: bool) -> str {
     let out = c.boot_args.clone() ?? DEFAULT_CMDLINE.clone()
-    out.push(" pci=off")
+    if !c.pci { out.push(" pci=off") }
     for d in c.drives {
         if d.root {
             let mode = if d.read_only || root_read_only { "ro" } else { "rw" }
@@ -552,7 +579,8 @@ pub fn Config.cmdline(c: Config, root_read_only: bool) -> str {
     for i in 0..c.pmems.len() {
         if c.pmems[i].root { out.push(" root=/dev/pmem$i ${if c.pmems[i].read_only { "ro" } else { "rw" }}") }
     }
-    for i in 0..c.device_count() {
+    // The guest finds PCI devices by itself.
+    for i in 0..(if c.pci { 0 } else { c.device_count() }) {
         let page = 786433 + i // 0xc0001000 >> 12
         out.push(" virtio_mmio.device=4K@0x")
         out.push(hex(page * 4096))
@@ -589,7 +617,7 @@ fn Rates.json(r: Rates) -> str {
 pub fn Config.machine_json(c: Config) -> str {
     let out = "{\"vcpu_count\":${c.vcpus},\"mem_size_mib\":${c.mem_mib},\"smt\":${c.smt},"
     if c.cpu_template != "" { out.push("\"cpu_template\":\"${c.cpu_template}\",") }
-    out.push("\"track_dirty_pages\":${c.track_dirty},\"huge_pages\":\"${c.huge_pages}\"")
+    out.push("\"track_dirty_pages\":${c.track_dirty},\"huge_pages\":\"${c.huge_pages}\",\"pcie_hotplug_ports\":${c.ports}")
     if c.mem_backend is .Some((kind, path)) { out.push(",\"mem_backend\":{\"backend_type\":\"$kind\",\"backend_path\":${quote(path)}}") }
     out.push("}")
     out

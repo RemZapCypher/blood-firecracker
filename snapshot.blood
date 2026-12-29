@@ -231,6 +231,8 @@ pub fn create(vm: fc.vmm.Vm, c: fc.config.Config, path: str, memory: str, diff: 
     let out = fc.state.start()
     fc.state.put_blob(mut out, std.bytes.of_str(c.json_for_snapshot()))
     fc.state.put_blob(mut out, vm.mem.plugged())
+    fc.state.put_flag(mut out, vm.pci)
+    vm.devices.with { mut d => for p in d.pmems { out.push_u64_le(p.gpa); out.push_u32_le(p.slot); out.push_u64_le(p.size) } }
     let templated = c.templated_msrs()?
     let clock: Option<u64> = .None
     let tscs: Vec<Tsc> = []
@@ -278,7 +280,8 @@ pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, f
     let r = fc.state.open(file.to_vec())?
     let text = r.blob()?
     let plugged = r.blob()?
-    let next = fc.config.parse(std.bytes.to_str(text) ?? "", c.id)?
+    let next = fc.config.parse(std.bytes.to_str(text) ?? "", c.id, r.flag()?)?
+    for i in 0..next.pmems.len() { let gpa = r.u64()?; let slot = r.u32()?; next.pmems[i].at = .Some((gpa, slot, r.u64()?)) }
     next.metadata = c.metadata.clone()
     next.mmds_limit = c.mmds_limit
     next.serial_fd = c.serial_fd

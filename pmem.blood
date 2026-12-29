@@ -6,16 +6,32 @@ const ALIGN: u64 = 2097152
 pub struct Pmem {
     counts: fc.metrics.Counters,
     t: fc.virtio.Transport, id: str, map: fc.sys.Raw, limiter: fc.limiter.Limiter,
+    gpa: u64, size: u64, slot: u32,
 }
 
-/// Maps `path` and gives it to the guest at `gpa`, in KVM memory slot `slot`.
-pub fn open(vm: i32, slot: u32, gpa: u64, id: str, path: str, read_only: bool, limiter: fc.limiter.Limiter) -> Pmem needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+/// Where a device may go: exactly the address of `at`, or the first room from `start` that none of `others` has.
+fn choose(at: Option<(u64, u64)>, start: u64, others: [Pmem], size: u64) -> u64 {
+    if at is .Some((gpa, _)) { return gpa }
+    let gpa = start
+    let moved = true
+    while moved {
+        moved = false
+        for o in others { if gpa < o.gpa + o.size && o.gpa < gpa + size { gpa = o.gpa + o.size; moved = true } }
+    }
+    gpa
+}
+
+/// Maps `path` and gives it to the guest at `at`, an address and the size it must have, or at the first room from `start`, in KVM memory
+/// slot `slot`.
+pub fn open(vm: i32, slot: u32, at: Option<(u64, u64)>, start: u64, others: [Pmem], id: str, path: str, read_only: bool, limiter: fc.limiter.Limiter) -> Pmem needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let fd = fc.sys.open(path, if read_only { fc.sys.O_RDONLY } else { fc.sys.O_RDWR })?
     defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
     let len = fc.sys.file_size(fd)?
     if len == 0 { fail fc.sys.Error { what: "Error backing file size is 0" } }
     let size = (len + ALIGN - 1) / ALIGN * ALIGN
-    if gpa + size > fc.layout.PAST_MMIO64_END { fail fc.sys.Error { what: "no guest address space is left for pmem device $id" } }
+    if at is .Some((_, old)) { if old != size { fail fc.sys.Error { what: "the file of pmem device $id does not have the size it had when saved" } } }
+    let gpa = choose(at, start, others, size)
+    if gpa > fc.layout.PAST_MMIO64_END || size > fc.layout.PAST_MMIO64_END - gpa { fail fc.sys.Error { what: "no guest address space is left for pmem device $id" } }
     let prot = if read_only { 1 } else { fc.sys.PROT_RW }
     // The guest sees whole 2 MiB units. What the file does not fill is memory that nothing keeps.
     let room = fc.sys.Sys.mmap(0, size, prot, fc.sys.MAP_ANON, -1, 0)
@@ -28,12 +44,15 @@ pub fn open(vm: i32, slot: u32, gpa: u64, id: str, path: str, read_only: bool, l
     config.push_u64_le(size)
     Pmem {
         counts: fc.metrics.new(fc.metrics.PMEM), t: fc.virtio.Transport.new(27, 0, move config, 1),
-        id: id.clone(), map: fc.sys.Raw { addr: room, len }, limiter,
+        id: id.clone(), map: fc.sys.Raw { addr: room, len }, limiter, gpa, size, slot,
     }
 }
 
-/// The first guest address past this device.
-pub fn Pmem.end(p: Pmem) -> u64 { std.bytes.load_u64_le(p.t.config, 0) + std.bytes.load_u64_le(p.t.config, 8) }
+/// Takes the file out of the guest's address space.
+pub fn Pmem.close(p: Pmem, vm: i32) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    fc.mem.set_slot(vm, p.slot, 0, p.gpa, 0, 0)?
+    let _ = fc.sys.Sys.munmap(p.map.addr, p.size) ?? -1
+}
 
 /// Serves flushes; answers whether to interrupt. All that wait are served by one `msync`.
 pub fn Pmem.process(mut p: Pmem, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {

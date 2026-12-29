@@ -25,6 +25,8 @@ pub struct Queue {
     /// Both sides say which ring entry they want to hear about next (EVENT_IDX), and the used index
     /// the driver last heard of.
     events: bool = false, told: u16 = 0,
+    /// The driver has yet to be interrupted for this queue.
+    due: bool = false,
 }
 
 /// One buffer of a request. The device writes to `write` segments and reads the others.
@@ -161,14 +163,32 @@ pub fn Transport.is_active(t: Transport) -> bool { t.in_state(DRIVER_OK, FAILED 
 pub fn Transport.has(t: Transport, feature: u64) -> bool { t.acked & (1 << feature) != 0 }
 
 /// Records that buffers were used; the caller then raises the interrupt line.
-pub fn Transport.mark_used(mut t: Transport) { t.irq_status |= 1 }
+pub fn Transport.mark_used(mut t: Transport) {
+    t.irq_status |= 1
+    for i in 0..t.queues.len() {
+        if t.queues[i].next_used != t.queues[i].told { t.queues[i].told = t.queues[i].next_used; t.queues[i].due = true }
+    }
+}
+
+/// Takes the interrupts to raise, for a transport with a vector for each: whether the
+/// configuration changed, and the queues with news.
+pub fn Transport.take_due(mut t: Transport) -> (bool, Vec<u64>) {
+    let out: Vec<u64> = []
+    if t.irq_status == 0 { return (false, out) }
+    for i in 0..t.queues.len() { if t.queues[i].due { out.push(i); t.queues[i].due = false } }
+    // Restored from a snapshot, which does not say which queue it was.
+    if t.irq_status & 1 != 0 && out.len() == 0 { for i in 0..t.queues.len() { if t.queues[i].ready { out.push(i) } } }
+    let config = t.irq_status & 2 != 0
+    t.irq_status = 0
+    (config, out)
+}
 
 /// Like `mark_used`, for a device that offers EVENT_IDX; answers whether to raise the line at all.
 pub fn Transport.finish(mut t: Transport, m: fc.mem.GuestMemory) -> bool needs { std.Unsafe } {
     let due = false
     for i in 0..t.queues.len() {
         let q = t.queues[i]
-        if q.wants_interrupt(m) { due = true }
+        if q.wants_interrupt(m) { due = true; q.due = true }
         t.queues[i] = q
     }
     if due { t.mark_used() }

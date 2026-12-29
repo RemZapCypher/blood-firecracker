@@ -1,0 +1,457 @@
+/// The PCI transport: configuration space, MSI-X, and the root ports devices are hot-plugged
+/// behind, from `pci/`, `devices/pci` and `devices/virtio/transport/pci`. What a virtio register
+/// does is still up to `fc.virtio`; `fc.vmm` joins the two.
+namespace fc.pci
+
+/// The offsets of a virtio device's structures in its one BAR.
+pub const COMMON_SIZE: u64 = 56
+const ISR_AT: u32 = 0x2000
+pub const DEVICE_AT: u64 = 0x4000
+pub const NOTIFY_AT: u64 = 0x6000
+const TABLE_AT: u64 = 0x8000
+const PBA_AT: u64 = 0x48000
+const BAR_SIZE: u64 = 0x80000
+
+const PORT_BAR_SIZE: u64 = 0x1000
+const PORT_PBA_AT: u64 = 0x800
+
+pub const NO_VECTOR: u16 = 0xffff
+/// Device numbers on bus 0, less the host bridge.
+pub const MAX_ON_ROOT: u64 = 31
+/// Configuration space beyond this many registers reads as 0.
+const REGS: u64 = 64
+
+// Registers of the configuration header, by index.
+const COMMAND: u64 = 1
+const BAR0: u64 = 4
+const BUSES: u64 = 6
+const MEMORY_WINDOW: u64 = 8
+const MEMORY_ENABLE: u32 = 2
+
+// Slot status and the matching slot control bits.
+const ATTENTION: u16 = 0x1
+const PRESENCE_CHANGED: u16 = 0x8
+const PRESENT: u16 = 0x40
+const LINK_CHANGED: u16 = 0x100
+const LINK_CHANGED_ENABLE: u16 = 0x1000
+const HOTPLUG_IRQ_ENABLE: u16 = 0x20
+const POWER_INDICATOR: u16 = 0x300
+/// The slot status bits the guest clears by writing 1 to them.
+const CLEARABLE: u16 = 0x11f
+/// Active, 2.5 GT/s, one lane.
+const LINK_UP: u16 = 0x2011
+
+/// An interrupt to send: a write of `data` to `addr`.
+@derive(Copy, Eq, Show)
+pub struct Message { addr: u64, data: u32 }
+
+pub struct Function {
+    bus: u8, dev: u8,
+    regs: Vec<u32>, writable: Vec<u32>,
+    /// Where the last capability is, and the next one goes.
+    last: u64 = 0, free: u64 = 0x40,
+    /// Where the BAR answers. It follows the BAR register when the guest turns decoding on.
+    base: u64, size: u64,
+    /// The MSI-X capability, the table and pending bits it describes, and the vectors still to send.
+    msix: u64 = 0, table_at: u64 = 0, pba_at: u64 = 0, table: Vec<u32> = [], pending: u64 = 0,
+    /// Which vector each event uses.
+    config_vector: u16 = NO_VECTOR, vectors: Vec<u16> = [],
+    /// The capability that reaches the BAR through configuration space.
+    window: u64 = 0,
+}
+
+pub struct Port {
+    f: Function, cap: u64, control: u16 = 0, status: u16 = 0, link: u16 = 0,
+    /// The guest was asked to let go of the device, and has.
+    removing: bool = false, acked: bool = false,
+}
+
+/// One PCI function: the host bridge, a device by its slot, or a root port.
+@derive(Copy, Eq, Show)
+pub enum Place { Host, End(u64), Port(u64) }
+
+/// Everything on the one PCI segment. `ends` runs parallel to the devices' slots.
+pub struct Root { address: u32 = 0, host: Function, ends: Vec<Function> = [], ports: Vec<Port> = [], out: Vec<Message> = [] }
+
+fn function(bus: u8, dev: u8, id: u32, class: u32, base: u64, size: u64) -> Function {
+    let f = Function { bus, dev, regs: Vec.filled(REGS, 0u32), writable: Vec.filled(REGS, 0u32), base, size }
+    f.regs[0] = id
+    f.regs[2] = class
+    f.writable[COMMAND] = 0xffff
+    if size > 0 {
+        // A 64-bit memory BAR.
+        f.regs[BAR0] = base.to_u32() | 4
+        f.regs[BAR0 + 1] = (base >> 32).to_u32()
+        f.writable[BAR0] = (std.u64.MAX ^ (size - 1)).to_u32()
+        f.writable[BAR0 + 1] = std.u32.MAX
+    }
+    f
+}
+
+/// Adds a capability to the list; answers its offset.
+fn Function.add(mut f: Function, cap: [u8]) -> u64 {
+    let at = f.free
+    for i in 0..cap.len() { f.regs[(at + i) / 4] |= cap[i].to_u32() << (((at + i) % 4) * 8).to_u32() }
+    if f.last == 0 {
+        f.regs[13] = at.to_u32()
+        f.regs[COMMAND] |= 0x100000
+    } else { f.regs[f.last / 4] |= at.to_u32() << 8 }
+    f.last = at
+    f.free = (at + cap.len() + 3) / 4 * 4
+    at
+}
+
+fn Function.add_msix(mut f: Function, count: u64, table_at: u64, pba_at: u64) {
+    let cap: Vec<u8> = [0x11, 0]
+    cap.push_u16_le((count - 1).to_u16())
+    cap.push_u32_le(table_at.to_u32())
+    cap.push_u32_le(pba_at.to_u32())
+    f.msix = f.add(cap)
+    f.writable[f.msix / 4] = 0xc0000000
+    f.table_at = table_at
+    f.pba_at = pba_at
+    f.table = Vec.filled(count * 4, 0u32)
+    // Vectors start out masked.
+    for i in 0..count { f.table[i * 4 + 3] = 1 }
+}
+
+/// A virtio structure capability: its type, then its place in the BAR.
+fn virtio_cap(kind: u8, offset: u32, size: u32, extra: Option<u32>) -> Vec<u8> {
+    let cap: Vec<u8> = [9, 0, if extra is .Some(_) { 20 } else { 16 }, kind, 0, 0, 0, 0]
+    cap.push_u32_le(offset)
+    cap.push_u32_le(size)
+    if extra is .Some(v) { cap.push_u32_le(v) }
+    cap
+}
+
+fn endpoint(bus: u8, dev: u8, device_type: u32, queues: u64, base: u64) -> Function {
+    let id = ((0x1040 + device_type) << 16) | 0x1af4
+    let class: u32 = match device_type { 1 => 0x02000001, 2 => 0x01800001, _ => 0xffff0001 }
+    let f = function(bus, dev, id, class, base, BAR_SIZE)
+    f.writable[3] = 0xff
+    f.writable[15] = 0xff
+    f.regs[11] = id
+    let _ = f.add(virtio_cap(1, 0, COMMON_SIZE.to_u32(), .None))
+    let _ = f.add(virtio_cap(3, ISR_AT, 1, .None))
+    let _ = f.add(virtio_cap(4, DEVICE_AT.to_u32(), 0x1000, .None))
+    let _ = f.add(virtio_cap(2, NOTIFY_AT.to_u32(), 0x1000, .Some(4)))
+    f.window = f.add(virtio_cap(5, 0, 0, .Some(0)))
+    f.writable[f.window / 4 + 1] = 0xff
+    f.writable[f.window / 4 + 2] = std.u32.MAX
+    f.writable[f.window / 4 + 3] = std.u32.MAX
+    f.add_msix(queues + 1, TABLE_AT, PBA_AT)
+    f.vectors = Vec.filled(queues, NO_VECTOR)
+    f
+}
+
+fn port(dev: u8, bus: u8, base: u64) -> Port {
+    let f = function(0, dev, 0x02001d0f, 0x06040001, base, PORT_BAR_SIZE)
+    f.regs[3] = 0x10000
+    f.writable[3] = 0xffff
+    f.regs[BUSES] = (bus.to_u32() << 16) | (bus.to_u32() << 8)
+    f.writable[BUSES] = std.u32.MAX
+    // The forwarding windows start out empty: their base is above their limit.
+    f.regs[7] = 0xf0
+    f.writable[7] = 0xf0f0
+    f.regs[MEMORY_WINDOW] = 0xfff0
+    f.writable[MEMORY_WINDOW] = 0xfff0fff0
+    f.regs[9] = 0x1fff1
+    f.writable[9] = 0xfff0fff0
+    f.writable[10] = std.u32.MAX
+    f.writable[11] = std.u32.MAX
+    f.writable[15] = 0xffff00ff
+    // PCI Express, version 2: a root port with a slot.
+    let cap: Vec<u8> = [0x10, 0]
+    cap.push_u16_le(0x142)
+    cap.push_u32_le(0)
+    cap.push_u32_le(0)
+    cap.push_u32_le(0x100011) // the port reports whether its link is up
+    cap.push_u32_le(0)
+    // Attention button, power indicator, hot-plug, no command completion; then the slot's number.
+    cap.push_u32_le(0x40051 | (bus.to_u32() << 19))
+    while cap.len() < 60 { cap.push(0) }
+    let at = f.add(cap)
+    f.add_msix(1, 0, PORT_PBA_AT)
+    Port { f, cap: at }
+}
+
+pub fn new() -> Root { Root { host: function(0, 0, 0x0d578086, 0x06000000, 0, 0) } }
+
+// --- Interrupts ---
+
+/// Whether vector `v` may be sent: MSI-X is on, and neither the function nor the vector is masked.
+fn Function.is_open(f: Function, v: u64) -> bool { f.regs[f.msix / 4] >> 30 == 2 && f.table[v * 4 + 3] & 1 == 0 }
+
+fn Function.message(f: Function, v: u64) -> Message {
+    Message { addr: f.table[v * 4].to_u64() | (f.table[v * 4 + 1].to_u64() << 32), data: f.table[v * 4 + 2] }
+}
+
+/// Sends `vector`, or remembers it until it is unmasked.
+pub fn Function.raise(mut f: Function, vector: u16, mut out: Vec<Message>) {
+    let v = vector.to_u64()
+    if v * 4 >= f.table.len() { return }
+    if f.is_open(v) { out.push(f.message(v)) } else { f.pending |= 1 << v }
+}
+
+fn Function.send_pending(mut f: Function, mut out: Vec<Message>) {
+    if f.pending == 0 { return }
+    for v in 0..f.table.len() / 4 {
+        if f.pending & (1 << v) != 0 && f.is_open(v) {
+            f.pending &= std.u64.MAX ^ (1 << v)
+            out.push(f.message(v))
+        }
+    }
+}
+
+/// Reads the MSI-X table or the pending bits.
+pub fn Function.read_msix(f: Function, offset: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size {
+        let at = offset + i
+        let b: u64 = if at >= f.table_at && at < f.table_at + f.table.len() * 4 {
+            let n = at - f.table_at
+            (f.table[n / 4] >> ((n % 4) * 8).to_u32()).to_u64() & 0xff
+        } else if at >= f.pba_at && at < f.pba_at + 8 { (f.pending >> ((at - f.pba_at) * 8)) & 0xff } else { 0 }
+        v |= b << (i * 8)
+    }
+    v
+}
+
+pub fn Function.write_msix(mut f: Function, offset: u64, size: u64, v: u64, mut out: Vec<Message>) {
+    if offset < f.table_at || offset + size > f.table_at + f.table.len() * 4 { return }
+    if (size != 4 && size != 8) || offset % size != 0 { return }
+    let at = (offset - f.table_at) / 4
+    f.table[at] = v.to_u32()
+    if size == 8 { f.table[at + 1] = (v >> 32).to_u32() }
+    f.send_pending(mut out)
+}
+
+/// The driver reset the device.
+pub fn Function.forget_vectors(mut f: Function) {
+    f.config_vector = NO_VECTOR
+    for i in 0..f.vectors.len() { f.vectors[i] = NO_VECTOR }
+    f.pending = 0
+}
+
+/// `v` if the function has that many vectors.
+pub fn Function.vector(f: Function, v: u64) -> u16 { if v < f.table.len() / 4 { v.to_u16() } else { NO_VECTOR } }
+
+// --- Configuration space ---
+
+/// The function at a bus, device and function number, packed as in a configuration address.
+pub fn Root.at(r: Root, bdf: u64) -> Option<Place> {
+    let bus = (bdf >> 8).to_u8()
+    let dev = ((bdf >> 3) & 31).to_u8()
+    if bdf & 7 != 0 || bdf > 0xffff { return .None }
+    if bus == 0 && dev == 0 { return .Some(Place.Host) }
+    for i in 0..r.ends.len() { if r.ends[i].bus == bus && r.ends[i].dev == dev { return .Some(Place.End(i)) } }
+    for i in 0..r.ports.len() { if bus == 0 && r.ports[i].f.dev == dev { return .Some(Place.Port(i)) } }
+    .None
+}
+
+pub fn Root.read(r: Root, p: Place, reg: u64) -> u32 {
+    if reg >= REGS { return 0 }
+    match p {
+        .Host => r.host.regs[reg],
+        .End(i) => r.ends[i].regs[reg],
+        .Port(i) => {
+            let q = r.ports[i].cap / 4
+            if reg == q + 6 { (r.ports[i].status.to_u32() << 16) | r.ports[i].control.to_u32() }
+            else if reg == q + 4 { r.ports[i].link.to_u32() << 16 }
+            else { r.ports[i].f.regs[reg] }
+        },
+    }
+}
+
+/// Writes the bits of register `reg` that `mask` selects and the function lets the guest change.
+fn Function.set(mut f: Function, reg: u64, mask: u32, v: u32, mut out: Vec<Message>) {
+    let m = mask & f.writable[reg]
+    f.regs[reg] = (f.regs[reg] & (std.u32.MAX ^ m)) | (v & m)
+    if f.msix > 0 && reg == f.msix / 4 { f.send_pending(mut out) }
+}
+
+/// Writes `size` bytes at byte `offset` of register `reg`.
+pub fn Root.write(mut r: Root, p: Place, reg: u64, offset: u64, size: u64, v: u64) {
+    if reg >= REGS || offset + size > 4 { return }
+    let mask = (((1u64 << (size * 8)) - 1) << (offset * 8)).to_u32()
+    let w = ((v << (offset * 8)) & 0xffffffff).to_u32()
+    let before = r.read(p, COMMAND) & MEMORY_ENABLE
+    let out = std.mem.replace(mut r.out, [])
+    match p {
+        .Host => r.host.set(reg, mask, w, mut out),
+        .End(i) => r.ends[i].set(reg, mask, w, mut out),
+        .Port(i) => {
+            if reg == r.ports[i].cap / 4 + 6 { r.ports[i].set_slot(mask, w) } else { r.ports[i].f.set(reg, mask, w, mut out) }
+        },
+    }
+    r.out = move out
+    if reg == COMMAND && before == 0 && r.read(p, COMMAND) & MEMORY_ENABLE != 0 { r.relocate(p) }
+}
+
+fn Function.bar(f: Function) -> u64 { (f.regs[BAR0] & 0xfffffff0).to_u64() | (f.regs[BAR0 + 1].to_u64() << 32) }
+
+/// Whether `size` bytes at `base` are in the devices' window and clear of every BAR but `mine`.
+fn Root.is_free(r: Root, base: u64, size: u64, mine: Option<Place>) -> bool {
+    if base < fc.layout.MMIO_DEVICES_START || base >= fc.layout.PCI_MMCONFIG_START || base + size > fc.layout.PCI_MMCONFIG_START { return false }
+    for i in 0..r.ends.len() {
+        let own = mine is .Some(p) && p == Place.End(i)
+        if !own && base < r.ends[i].base + r.ends[i].size && r.ends[i].base < base + size { return false }
+    }
+    for i in 0..r.ports.len() {
+        let own = mine is .Some(p) && p == Place.Port(i)
+        if !own && base < r.ports[i].f.base + PORT_BAR_SIZE && r.ports[i].f.base < base + size { return false }
+    }
+    true
+}
+
+/// Moves a BAR to where its register says, if that place is good.
+fn Root.relocate(mut r: Root, p: Place) {
+    match p {
+        .Host => {},
+        .End(i) => { let to = r.ends[i].bar(); if r.is_free(to, r.ends[i].size, .Some(p)) { r.ends[i].base = to } },
+        .Port(i) => { let to = r.ports[i].f.bar(); if r.is_free(to, r.ports[i].f.size, .Some(p)) { r.ports[i].f.base = to } },
+    }
+}
+
+/// The function whose BAR holds `addr`, and the offset into it.
+pub fn Root.find(r: Root, addr: u64) -> Option<(Place, u64)> {
+    for i in 0..r.ends.len() { if addr >= r.ends[i].base && addr - r.ends[i].base < r.ends[i].size { return .Some((Place.End(i), addr - r.ends[i].base)) } }
+    for i in 0..r.ports.len() { let f = r.ports[i].f.base; if addr >= f && addr - f < PORT_BAR_SIZE { return .Some((Place.Port(i), addr - f)) } }
+    .None
+}
+
+// --- Putting devices in ---
+
+/// A free place for a BAR of `size` bytes, inside `from..to`.
+fn Root.allocate(r: Root, size: u64, from: u64, to: u64) -> u64 fails { fc.sys.Error } {
+    let at = (from + size - 1) / size * size
+    while at + size <= to {
+        if r.is_free(at, size, .None) { return at }
+        at += size
+    }
+    fail fc.sys.Error { what: "no room is left for the registers of a PCI device" }
+}
+
+/// Puts a virtio device on the root bus.
+pub fn Root.attach(mut r: Root, device_type: u32, queues: u64) fails { fc.sys.Error } {
+    let base = r.allocate(BAR_SIZE, fc.layout.MMIO_DEVICES_START, fc.layout.PCI_MMCONFIG_START)?
+    r.ends.push(endpoint(0, (r.ends.len() + r.ports.len() + 1).to_u8(), device_type, queues, base))
+}
+
+pub fn Root.add_ports(mut r: Root, count: u64) fails { fc.sys.Error } {
+    for i in 0..count {
+        let base = r.allocate(PORT_BAR_SIZE, fc.layout.MMIO_DEVICES_START, fc.layout.PCI_MMCONFIG_START)?
+        r.ports.push(port((r.ends.len() + i + 1).to_u8(), (i + 1).to_u8(), base))
+    }
+}
+
+/// The last bus number the guest may find.
+pub fn Root.last_bus(r: Root) -> u8 { r.ports.len().to_u8() }
+
+/// A root port with nothing behind it.
+pub fn Root.free_port(r: Root) -> Option<u64> {
+    for i in 0..r.ports.len() {
+        let used = false
+        for e in r.ends { if e.bus.to_u64() == i + 1 { used = true } }
+        if !used { return .Some(i) }
+    }
+    .None
+}
+
+/// Puts a virtio device behind root port `i`, and tells the guest.
+pub fn Root.plug(mut r: Root, i: u64, device_type: u32, queues: u64) fails { fc.sys.Error } {
+    let window = r.ports[i].f.regs[MEMORY_WINDOW]
+    let from = (window & 0xfff0).to_u64() << 16
+    let to = ((window & 0xfff00000).to_u64() | 0xfffff) + 1
+    // Before the guest has given the port a window, any place will do: the guest then moves the BAR.
+    let base = if from < to { r.allocate(BAR_SIZE, from, to)? } else { r.allocate(BAR_SIZE, fc.layout.MMIO_DEVICES_START, fc.layout.PCI_MMCONFIG_START)? }
+    r.ends.push(endpoint((i + 1).to_u8(), 0, device_type, queues, base))
+    r.ports[i].link |= LINK_UP
+    r.ports[i].status |= PRESENT
+    r.changed(i, PRESENCE_CHANGED | LINK_CHANGED)
+}
+
+/// Asks the guest to let go of the device behind port `i`, as its attention button does.
+pub fn Root.request_removal(mut r: Root, i: u64) {
+    if r.ports[i].removing { return }
+    r.ports[i].removing = true
+    r.changed(i, ATTENTION)
+}
+
+/// Takes out the device in slot `slot`, and tells the guest if a port held it.
+pub fn Root.remove(mut r: Root, slot: u64) {
+    let bus = r.ends[slot].bus.to_u64()
+    let _ = try r.ends.remove(slot)
+    if bus == 0 { return }
+    let i = bus - 1
+    r.ports[i].removing = false
+    r.ports[i].acked = false
+    r.ports[i].link = 0
+    r.ports[i].status &= std.u16.MAX ^ PRESENT
+    r.changed(i, PRESENCE_CHANGED | LINK_CHANGED)
+}
+
+/// Records slot events at port `i`, and interrupts the guest if it asked to hear of them.
+fn Root.changed(mut r: Root, i: u64, what: u16) {
+    r.ports[i].status |= what
+    let c = r.ports[i].control
+    let wanted = (what & c & (ATTENTION | PRESENCE_CHANGED)) != 0 || (what & LINK_CHANGED != 0 && c & LINK_CHANGED_ENABLE != 0)
+    if c & HOTPLUG_IRQ_ENABLE == 0 || !wanted { return }
+    let out = std.mem.replace(mut r.out, [])
+    r.ports[i].f.raise(0, mut out)
+    r.out = move out
+}
+
+/// The guest wrote slot control, slot status or both. Turning the power indicator off is how it
+/// says that it is done with a device it was asked to let go.
+fn Port.set_slot(mut p: Port, mask: u32, v: u32) {
+    let old = p.control
+    let m = mask.to_u16() & 0x1fff
+    p.control = (old & (std.u16.MAX ^ m)) | (v.to_u16() & m)
+    p.status &= std.u16.MAX ^ (((v & mask) >> 16).to_u16() & CLEARABLE)
+    let off = p.control & POWER_INDICATOR == POWER_INDICATOR && old & POWER_INDICATOR != POWER_INDICATOR
+    if off && p.removing { p.removing = false; p.acked = true }
+}
+
+// --- Snapshots ---
+
+pub fn Function.save(f: Function, mut out: Vec<u8>) {
+    out.push_u32_le((f.bus.to_u32() << 8) | f.dev.to_u32())
+    for v in f.regs { out.push_u32_le(v) }
+    out.push_u64_le(f.base)
+    out.push_u32_le(f.table.len().to_u32())
+    for v in f.table { out.push_u32_le(v) }
+    out.push_u64_le(f.pending)
+    out.push_u32_le(f.config_vector.to_u32())
+    for v in f.vectors { out.push_u32_le(v.to_u32()) }
+}
+
+pub fn Function.restore(mut f: Function, mut r: fc.state.Reader) fails { fc.sys.Error } {
+    let place = r.u32()?
+    f.bus = (place >> 8).to_u8()
+    f.dev = place.to_u8()
+    for i in 0..REGS { f.regs[i] = r.u32()? }
+    f.base = r.u64()?
+    if r.u32()?.to_u64() != f.table.len() { fail fc.sys.Error { what: "invalid snapshot: a PCI device does not match its configuration" } }
+    for i in 0..f.table.len() { f.table[i] = r.u32()? }
+    f.pending = r.u64()?
+    f.config_vector = r.u32()?.to_u16()
+    for i in 0..f.vectors.len() { f.vectors[i] = r.u32()?.to_u16() }
+    if f.base < fc.layout.MMIO_DEVICES_START || f.base >= fc.layout.PCI_MMCONFIG_START || f.base % f.size != 0 { fail fc.sys.Error { what: "invalid snapshot: a PCI device has a bad address" } }
+}
+
+pub fn Port.save(p: Port, mut out: Vec<u8>) {
+    p.f.save(mut out)
+    for v in [p.control, p.status, p.link] { out.push_u32_le(v.to_u32()) }
+    fc.state.put_flag(mut out, p.removing)
+    fc.state.put_flag(mut out, p.acked)
+}
+
+pub fn Port.restore(mut p: Port, mut r: fc.state.Reader) fails { fc.sys.Error } {
+    p.f.restore(mut r)?
+    p.control = r.u32()?.to_u16()
+    p.status = r.u32()?.to_u16()
+    p.link = r.u32()?.to_u16()
+    p.removing = r.flag()?
+    p.acked = r.flag()?
+}

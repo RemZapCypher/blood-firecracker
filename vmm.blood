@@ -18,6 +18,8 @@ pub struct Devices {
     vsocks: Vec<fc.vsock.Vsock>, rngs: Vec<fc.misc.Rng>,
     pmems: Vec<fc.pmem.Pmem>, mems: Vec<fc.hotplug.Mem>, vhosts: Vec<fc.vhost.Vhost>,
     store: fc.mmds.Store,
+    /// The PCI bus, if devices sit on one and not on virtio-mmio.
+    roots: Vec<fc.pci.Root> = [],
     counts: fc.metrics.Counters,
     /// Where the serial port's output goes, and how fast it may.
     out_fd: i32 = 1, out_rate: fc.limiter.Bucket = fc.limiter.Bucket {},
@@ -48,6 +50,7 @@ pub struct Vm {
     filter: Vec<u64> = [],
     /// One more than the exit code, once a vCPU has ended the microVM.
     ending: std.sync.Atomic<u32> = std.sync.Atomic.new(0),
+    pci: bool = false,
     log: fc.log.Log = fc.log.Log {}, boot_timer: Option<(u64, u64)> = .None,
 }
 
@@ -103,21 +106,9 @@ pub fn new_devices(c: fc.config.Config, vm: i32) -> Devices needs { fc.sys.Sys, 
         counts: fc.metrics.new(fc.metrics.UART), out_fd: c.serial_fd,
         out_rate: fc.limiter.Bucket.new(c.serial_rate.size, c.serial_rate.burst, c.serial_rate.refill_ms),
     }
-    for x in c.drives {
-        if x.socket is .Some(path) {
-            let v = fc.vhost.open(vm, fc.layout.GSI_LEGACY_START + d.slots.len().to_u32(), x.id, path, x.cache == "Writeback")?
-            d.slots.push(Slot { kind: .Vhost, index: d.vhosts.len() })
-            d.vhosts.push(move v)
-            continue
-        }
-        d.slots.push(Slot { kind: .Block, index: d.blocks.len() })
-        d.blocks.push(fc.block.open(x)?)
-    }
-    for x in c.ifaces {
-        d.slots.push(Slot { kind: .Net, index: d.nets.len() })
-        let mac: Option<[u8; 6]> = if x.mac is .Some(m) { fc.config.parse_mac(m) } else { .None }
-        d.nets.push(fc.net.open(x.id, x.tap, mac, x.mtu, c.mmds_address(x.id), x.rx.limiter(), x.tx.limiter())?)
-    }
+    if c.pci { d.roots.push(fc.pci.new()) }
+    for x in c.drives { d.add_drive(vm, x)? }
+    for x in c.ifaces { d.add_iface(c, x)? }
     if c.balloon is .Some(b) {
         d.slots.push(Slot { kind: .Balloon, index: 0 })
         d.balloons.push(fc.misc.Balloon.new(b.amount_mib, b.deflate_on_oom, b.interval_s, b.hinting, b.reporting))
@@ -130,18 +121,131 @@ pub fn new_devices(c: fc.config.Config, vm: i32) -> Devices needs { fc.sys.Sys, 
         d.slots.push(Slot { kind: .Entropy, index: 0 })
         d.rngs.push(fc.misc.Rng.new(r.limiter()))
     }
-    let next = fc.layout.PAST_MMIO64 + (if c.hotplug is .Some(h) { h.total_mib << 20 } else { 0 })
-    for x in c.pmems {
-        d.slots.push(Slot { kind: .Pmem, index: d.pmems.len() })
-        let p = fc.pmem.open(vm, fc.mem.PMEM_SLOT + d.pmems.len().to_u32(), next, x.id, x.path, x.read_only, x.rates.limiter())?
-        next = p.end()
-        d.pmems.push(move p)
-    }
+    for x in c.pmems { d.add_pmem(vm, c, x)? }
     if c.hotplug is .Some(h) {
         d.slots.push(Slot { kind: .Mem, index: 0 })
         d.mems.push(fc.hotplug.new(vm, fc.layout.PAST_MMIO64, h.total_mib, h.block_mib, h.slot_mib))
     }
+    if d.roots.len() > 0 {
+        for s in d.slots { let t = d.transport(s); let (kind, queues) = (t.device_type, t.queues.len()); d.roots[0].attach(kind, queues)? }
+        d.roots[0].add_ports(c.ports)?
+    }
     d
+}
+
+fn Devices.add_drive(mut d: Devices, vm: i32, x: fc.config.Drive) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if x.socket is .Some(path) {
+        let gsi: Option<u32> = if d.roots.len() > 0 { .None } else { .Some(fc.layout.GSI_LEGACY_START + d.slots.len().to_u32()) }
+        let v = fc.vhost.open(vm, gsi, x.id, path, x.cache == "Writeback")?
+        d.slots.push(Slot { kind: .Vhost, index: d.vhosts.len() })
+        d.vhosts.push(move v)
+        return
+    }
+    let b = fc.block.open(x)?
+    d.slots.push(Slot { kind: .Block, index: d.blocks.len() })
+    d.blocks.push(move b)
+}
+
+fn Devices.add_iface(mut d: Devices, c: fc.config.Config, x: fc.config.Iface) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let mac: Option<[u8; 6]> = if x.mac is .Some(m) { fc.config.parse_mac(m) } else { .None }
+    let n = fc.net.open(x.id, x.tap, mac, x.mtu, c.mmds_address(x.id), x.rx.limiter(), x.tx.limiter())?
+    d.slots.push(Slot { kind: .Net, index: d.nets.len() })
+    d.nets.push(move n)
+}
+
+fn Devices.add_pmem(mut d: Devices, vm: i32, c: fc.config.Config, x: fc.config.PmemConfig) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let start = fc.layout.PAST_MMIO64 + (if c.hotplug is .Some(h) { h.total_mib << 20 } else { 0 })
+    let slot = fc.mem.PMEM_SLOT
+    let at: Option<(u64, u64)> = .None
+    if x.at is .Some((gpa, old, size)) { slot = old; at = .Some((gpa, size)) } else {
+        let taken = true
+        while taken {
+            taken = false
+            for p in d.pmems { if p.slot == slot { slot += 1; taken = true } }
+        }
+    }
+    if slot < fc.mem.PMEM_SLOT || slot >= fc.mem.HOT_SLOT { fail fc.sys.Error { what: "no KVM memory slot is left for pmem device ${x.id}" } }
+    let p = fc.pmem.open(vm, slot, at, start, d.pmems, x.id, x.path, x.read_only, x.rates.limiter())?
+    d.slots.push(Slot { kind: .Pmem, index: d.pmems.len() })
+    d.pmems.push(move p)
+}
+
+/// Hot-plugs the last device of section `what` of `c` behind a free root port.
+pub fn Devices.plug(mut d: Devices, vm: i32, c: fc.config.Config, what: str) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let .Some(port) = d.roots[0].free_port() else {
+        fail fc.sys.Error { what: "No PCIe root port is free. Every configured root port already has a device in it; raise `pcie_hotplug_ports` in the machine configuration to allow more hot-plugged devices." }
+    }
+    match what {
+        "drives" => d.add_drive(vm, c.drives[c.drives.len() - 1])?,
+        "pmem" => d.add_pmem(vm, c, c.pmems[c.pmems.len() - 1])?,
+        _ => d.add_iface(c, c.ifaces[c.ifaces.len() - 1])?,
+    }
+    let last = d.slots.len() - 1
+    let t = d.transport(d.slots[last])
+    let (kind, queues) = (t.device_type, t.queues.len())
+    try { d.roots[0].plug(port, kind, queues)? } catch {
+        fc.sys.Error { what } => { d.close(last, vm); fail fc.sys.Error { what } },
+    }
+}
+
+/// The slot of the drive, interface or pmem device called `id`.
+pub fn Devices.named(d: Devices, what: str, id: str) -> Option<u64> {
+    for n in 0..d.slots.len() {
+        let i = d.slots[n].index
+        let hit = match d.slots[n].kind {
+            .Block => what == "drives" && d.blocks[i].id == id,
+            .Vhost => what == "drives" && d.vhosts[i].id == id,
+            .Net => what == "network-interfaces" && d.nets[i].id == id,
+            .Pmem => what == "pmem" && d.pmems[i].id == id,
+            _ => false,
+        }
+        if hit { return .Some(n) }
+    }
+    .None
+}
+
+/// Closes the device in slot `n` and forgets it. The slots after it move down.
+fn Devices.close(mut d: Devices, n: u64, vm: i32) needs { fc.sys.Sys, std.Unsafe } {
+    let s = d.slots[n]
+    let i = s.index
+    match s.kind {
+        .Block => { d.blocks[i].close(); let _ = try d.blocks.remove(i) },
+        .Vhost => { d.vhosts[i].close(); let _ = try d.vhosts.remove(i) },
+        .Net => { d.nets[i].close(); let _ = try d.nets.remove(i) },
+        .Pmem => { d.pmems[i].close(vm) ?? (); let _ = try d.pmems.remove(i) },
+        _ => return,
+    }
+    let _ = try d.slots.remove(n)
+    for k in 0..d.slots.len() { if d.slots[k].kind == s.kind && d.slots[k].index > i { d.slots[k].index -= 1 } }
+    d.wake = true
+}
+
+/// Takes the device in slot `n` away from the guest, whether or not it is ready.
+pub fn Devices.unplug(mut d: Devices, n: u64, vm: i32) needs { fc.sys.Sys, std.Unsafe } {
+    d.close(n, vm)
+    d.roots[0].remove(n)
+}
+
+/// The hot-plugged devices the guest has let go of, as (section, id).
+pub fn Devices.released(d: Devices) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for r in d.roots {
+        for p in 0..r.ports.len() {
+            if !r.ports[p].acked { continue }
+            for n in 0..r.ends.len() {
+                if r.ends[n].bus.to_u64() != p + 1 { continue }
+                let i = d.slots[n].index
+                match d.slots[n].kind {
+                    .Block => out.push(("drives", d.blocks[i].id.clone())),
+                    .Vhost => out.push(("drives", d.vhosts[i].id.clone())),
+                    .Net => out.push(("network-interfaces", d.nets[i].id.clone())),
+                    .Pmem => out.push(("pmem", d.pmems[i].id.clone())),
+                    _ => {},
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Builds the microVM `c` describes, ready to run.
@@ -160,13 +264,15 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
     if c.initrd is .Some(path) { initrd = .Some(fc.loader.load_initrd(m, path)?) }
     let devices = new_devices(c, vm)?
     let slots: Vec<fc.tables.MmioSlot> = []
-    for i in 0..devices.slots.len() {
+    if c.pci && devices.slots.len() + c.ports > fc.pci.MAX_ON_ROOT { fail fc.sys.Error { what: "too many devices: ${fc.pci.MAX_ON_ROOT} fit on the PCI root bus, hot-plug ports included" } }
+    let last_bus: Option<u8> = if devices.roots.len() > 0 { .Some(devices.roots[0].last_bus()) } else { .None }
+    for i in 0..(if c.pci { 0 } else { devices.slots.len() }) {
         slots.push(fc.tables.MmioSlot {
             addr: fc.layout.MMIO_DEVICES_START + i * fc.layout.MMIO_LEN, gsi: fc.layout.GSI_LEGACY_START + i.to_u32(),
         })
     }
     fc.boot.write(m, kernel, fc.boot.memory_map(fc.layout.memory_regions(c.mem_mib << 20)), c.cmdline(devices.vhosts.len() > 0 && devices.slots[0].kind == .Vhost && devices.vhosts[0].is_read_only()), initrd)?
-    try { fc.tables.write(m, c.vcpus.to_u8(), slots)? } catch {
+    try { fc.tables.write(m, c.vcpus.to_u8(), slots, last_bus)? } catch {
         fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small for the firmware tables" },
     }
 
@@ -196,6 +302,7 @@ pub fn assemble(kvm: i32, fd: i32, move mem: fc.mem.GuestMemory, move vcpus: Vec
     for _ in vcpus { tids.push(std.sync.Atomic.new(0)) }
     Vm {
         kvm, fd, mem, vcpus, tty: fc.console.raw_mode()?, wake: fc.sys.new_event()?,
+        pci: devices.roots.len() > 0,
         gate: Gate { paused: std.sync.Atomic.new(paused), parked: std.sync.Atomic.new(0), tids },
         devices: std.sync.Mutex.new(devices),
     }
@@ -258,7 +365,188 @@ pub fn Vm.finish(move vm: Vm) {
     let _ = std.sync.Mutex.into_inner(move devices)
 }
 
-pub fn Vm.interrupt(vm: Vm, slot: u64) needs { fc.kvm.Kvm } { fc.kvm.pulse(vm.fd, fc.layout.GSI_LEGACY_START + slot.to_u32()) }
+/// Interrupts the guest for the device in `slot`. On PCI that means every interrupt that is due:
+/// slots may have moved since the caller looked.
+pub fn Vm.interrupt(vm: Vm, slot: u64) needs { fc.kvm.Kvm } {
+    if vm.pci { vm.send_messages() } else { fc.kvm.pulse(vm.fd, fc.layout.GSI_LEGACY_START + slot.to_u32()) }
+}
+
+/// Sends the message-signalled interrupts that are due.
+pub fn Vm.send_messages(vm: Vm) needs { fc.kvm.Kvm } {
+    let due = vm.devices.with { mut d => d.messages() }
+    for m in due { fc.kvm.message(vm.fd, m) }
+}
+
+fn Devices.take_due(mut d: Devices, s: Slot) -> (bool, Vec<u64>) {
+    match s.kind {
+        .Block => d.blocks[s.index].t.take_due(),
+        .Net => d.nets[s.index].t.take_due(),
+        .Balloon => d.balloons[s.index].t.take_due(),
+        .Vsock => d.vsocks[s.index].t.take_due(),
+        .Entropy => d.rngs[s.index].t.take_due(),
+        .Pmem => d.pmems[s.index].t.take_due(),
+        .Mem => d.mems[s.index].t.take_due(),
+        .Vhost => d.vhosts[s.index].t.take_due(),
+    }
+}
+
+fn Devices.messages(mut d: Devices) -> Vec<fc.pci.Message> {
+    if d.roots.len() == 0 { return [] }
+    let out = std.mem.replace(mut d.roots[0].out, [])
+    for n in 0..d.slots.len() {
+        let (config, queues) = d.take_due(d.slots[n])
+        if config { let v = d.roots[0].ends[n].config_vector; d.roots[0].ends[n].raise(v, mut out) }
+        for q in queues { let v = d.roots[0].ends[n].vectors[q]; d.roots[0].ends[n].raise(v, mut out) }
+    }
+    out
+}
+
+/// Reads a PCI configuration register; there are ones where no function is.
+fn Devices.config_read(mut d: Devices, bdf: u64, reg: u64) -> u32 {
+    let .Some(p) = d.roots[0].at(bdf) else { return std.u32.MAX }
+    if p is .End(n) {
+        let w = d.roots[0].ends[n].window / 4
+        if reg == w + 4 {
+            let len = d.roots[0].ends[n].regs[w + 3].to_u64()
+            return if len == 1 || len == 2 || len == 4 { d.bar_read(n, d.roots[0].ends[n].regs[w + 2].to_u64(), len).to_u32() } else { 0 }
+        }
+    }
+    d.roots[0].read(p, reg)
+}
+
+fn Devices.config_write(mut d: Devices, m: fc.mem.GuestMemory, bdf: u64, reg: u64, offset: u64, size: u64, v: u64) needs { fc.sys.Sys, std.Unsafe } {
+    let .Some(p) = d.roots[0].at(bdf) else { return }
+    if p is .End(n) {
+        let w = d.roots[0].ends[n].window / 4
+        if reg == w + 4 {
+            let len = d.roots[0].ends[n].regs[w + 3].to_u64()
+            if offset == 0 && size >= len && (len == 1 || len == 2 || len == 4) { d.bar_write(n, m, d.roots[0].ends[n].regs[w + 2].to_u64(), len, v & ((1u64 << (len * 8)) - 1)) }
+            return
+        }
+    }
+    d.roots[0].write(p, reg, offset, size, v)
+    // The event loop finishes a hot-unplug.
+    if p is .Port(i) { if d.roots[0].ports[i].acked { d.wake = true } }
+}
+
+/// Reads the BAR of the device in slot `n`.
+fn Devices.bar_read(d: Devices, n: u64, offset: u64, size: u64) -> u64 {
+    let s = d.slots[n]
+    if offset >= fc.pci.DEVICE_AT && offset < fc.pci.DEVICE_AT + 0x1000 { return d.read(s, 0x100 + offset - fc.pci.DEVICE_AT, size) }
+    if offset >= fc.pci.COMMON_SIZE { return d.roots[0].ends[n].read_msix(offset, size) }
+    if size == 8 { return d.bar_read(n, offset, 4) | (d.bar_read(n, offset + 4, 4) << 32) }
+    let t = d.transport(s)
+    let i = t.queue_select.to_u64()
+    let q = if i < t.queues.len() { t.queues[i] } else { fc.virtio.Queue {} }
+    let exists = i < t.queues.len()
+    match offset {
+        0x00 => t.features_select.to_u64(),
+        0x04 => t.read(0x10, 4),
+        0x08 => t.driver_select.to_u64(),
+        0x0c => if t.driver_select < 2 { (t.acked >> (t.driver_select.to_u64() * 32)) & 0xffffffff } else { 0 },
+        0x10 => d.roots[0].ends[n].config_vector.to_u64(),
+        0x12 => t.queues.len(),
+        0x14 => t.status.to_u64() & 0xff,
+        0x15 => t.generation.to_u64() & 0xff,
+        0x16 => i,
+        0x18 => if exists && q.size == 0 { fc.virtio.QUEUE_MAX.to_u64() } else { q.size.to_u64() },
+        0x1a => if exists { d.roots[0].ends[n].vectors[i].to_u64() } else { fc.pci.NO_VECTOR.to_u64() },
+        0x1c => if q.ready { 1 } else { 0 },
+        0x1e => i,
+        0x20 => q.desc & 0xffffffff,
+        0x24 => q.desc >> 32,
+        0x28 => q.avail & 0xffffffff,
+        0x2c => q.avail >> 32,
+        0x30 => q.used & 0xffffffff,
+        0x34 => q.used >> 32,
+        _ => 0,
+    }
+}
+
+/// Where virtio-mmio has the common configuration's writable registers.
+const MMIO_NAMES: [(u64, u64); 13] = [
+    (0x00, 0x14), (0x08, 0x24), (0x0c, 0x20), (0x14, 0x70), (0x16, 0x30), (0x18, 0x38), (0x1c, 0x44),
+    (0x20, 0x80), (0x24, 0x84), (0x28, 0x90), (0x2c, 0x94), (0x30, 0xa0), (0x34, 0xa4),
+]
+
+/// Writes the BAR of the device in slot `n`. Any interrupt this makes due goes out with the rest.
+fn Devices.bar_write(mut d: Devices, n: u64, m: fc.mem.GuestMemory, offset: u64, size: u64, v: u64) needs { fc.sys.Sys, std.Unsafe } {
+    let s = d.slots[n]
+    if offset >= fc.pci.NOTIFY_AT && offset < fc.pci.NOTIFY_AT + 0x1000 {
+        let _ = d.write(s, m, 0x50, 4, (offset - fc.pci.NOTIFY_AT) / 4)
+    } else if offset >= fc.pci.DEVICE_AT && offset < fc.pci.DEVICE_AT + 0x1000 {
+        let _ = d.write(s, m, 0x100 + offset - fc.pci.DEVICE_AT, size, v)
+    } else if offset >= fc.pci.COMMON_SIZE {
+        let out = std.mem.replace(mut d.roots[0].out, [])
+        d.roots[0].ends[n].write_msix(offset, size, v, mut out)
+        d.roots[0].out = move out
+    } else if size == 8 {
+        d.bar_write(n, m, offset, 4, v & 0xffffffff)
+        d.bar_write(n, m, offset + 4, 4, v >> 32)
+    } else if offset == 0x10 {
+        d.roots[0].ends[n].config_vector = d.roots[0].ends[n].vector(v)
+    } else if offset == 0x1a {
+        let q = d.transport(s).queue_select.to_u64()
+        if q < d.roots[0].ends[n].vectors.len() { d.roots[0].ends[n].vectors[q] = d.roots[0].ends[n].vector(v) }
+    } else {
+        for (here, there) in MMIO_NAMES { if here == offset { let _ = d.write(s, m, there, 4, v) } }
+        if offset == 0x14 && v == 0 { d.roots[0].ends[n].forget_vectors() }
+    }
+}
+
+/// Handles an access to the PCI memory window or to configuration space; a read answers with the value.
+fn Devices.pci_access(mut d: Devices, m: fc.mem.GuestMemory, addr: u64, size: u64, write: Option<u64>) -> u64 needs { fc.sys.Sys, std.Unsafe } {
+    if addr >= fc.layout.PCI_MMCONFIG_START {
+        if addr >= fc.layout.PCI_MMCONFIG_START + fc.layout.PCI_MMCONFIG_SIZE { return 0 }
+        let at = addr - fc.layout.PCI_MMCONFIG_START
+        let (bdf, reg, offset) = (at >> 12, (at & 0xfff) / 4, at % 4)
+        if write is .Some(v) { d.config_write(m, bdf, reg, offset, size, v); return 0 }
+        return d.config_read(bdf, reg).to_u64() >> (offset * 8)
+    }
+    let .Some((p, offset)) = d.roots[0].find(addr) else { return if write is .None { std.u64.MAX } else { 0 } }
+    match p {
+        .End(n) => { if write is .Some(v) { d.bar_write(n, m, offset, size, v); 0 } else { d.bar_read(n, offset, size) } },
+        .Port(i) => {
+            let .Some(v) = write else { return d.roots[0].ports[i].f.read_msix(offset, size) }
+            let out = std.mem.replace(mut d.roots[0].out, [])
+            d.roots[0].ports[i].f.write_msix(offset, size, v, mut out)
+            d.roots[0].out = move out
+            0
+        },
+        .Host => 0,
+    }
+}
+
+/// Handles the configuration ports, 0xcf8 (the address) to 0xcff (the data).
+fn Devices.pci_port(mut d: Devices, m: fc.mem.GuestMemory, port: u64, size: u64, write: Option<u64>) -> u64 needs { fc.sys.Sys, std.Unsafe } {
+    let at = port - 0xcf8
+    if at < 4 {
+        if at + size > 4 { return std.u64.MAX }
+        let mask = ((1u64 << (size * 8)) - 1) << (at * 8)
+        let .Some(v) = write else { return d.roots[0].address.to_u64() >> (at * 8) }
+        d.roots[0].address = ((d.roots[0].address.to_u64() & (std.u64.MAX ^ mask)) | ((v << (at * 8)) & mask)).to_u32()
+        return 0
+    }
+    let a = d.roots[0].address.to_u64()
+    if a >> 31 == 0 { return std.u64.MAX }
+    let (bdf, reg) = ((a >> 8) & 0xffff, (a & 0xff) / 4)
+    if write is .Some(v) { d.config_write(m, bdf, reg, at - 4, size, v); return 0 }
+    d.config_read(bdf, reg).to_u64() >> ((at - 4) * 8)
+}
+
+/// Does a PCI access for the guest, and what it leads to.
+fn Vm.pci_io(vm: Vm, at: u64, size: u64, write: Option<u64>, is_port: bool) -> u64 needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let m = vm.mem
+    let (v, wake, due) = vm.devices.with { mut d =>
+        let v = if is_port { d.pci_port(m, at, size, write) } else { d.pci_access(m, at, size, write) }
+        let wake = d.wake
+        d.wake = false
+        (v, wake, if write is .None { [] } else { d.messages() })
+    }
+    for x in due { fc.kvm.message(vm.fd, x) }
+    if wake { fc.sys.signal_event(vm.wake) }
+    v
+}
 
 /// The signal that takes a vCPU out of the guest. It stays blocked except inside `KVM_RUN`, so it
 /// needs no handler, and one sent just before `KVM_RUN` still interrupts it.
@@ -348,6 +636,13 @@ fn Vm.port_io(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsaf
     let at = run.get64(40)
     for i in 0..run.get32(36).to_u64() {
         let pos = at + i * size
+        if vm.pci && port >= 0xcf8 && port < 0xd00 {
+            let v: u64 = 0
+            for j in 0..size { v |= run.get8(pos + j).to_u64() << (j * 8) }
+            let got = vm.pci_io(port, size, if is_out { .Some(v) } else { .None }, true)
+            if !is_out { for j in 0..size { run.put8(pos + j, (got >> (j * 8)).to_u8()) } }
+            continue
+        }
         if is_out {
             // Devices here are byte-wide; wider accesses go nowhere, as in Firecracker.
             if size == 1 { vm.port_write(port, run.get8(pos)) }
@@ -409,6 +704,11 @@ fn Vm.mmio(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
         if addr == fc.layout.MMIO32_MEM_START && is_write && size == 1 && v & 0xff == 123 { vm.boot_done() }
         return
     }
+    if vm.pci {
+        let got = vm.pci_io(addr, size, if is_write { .Some(v & (if size == 8 { std.u64.MAX } else { (1u64 << (size * 8)) - 1 })) } else { .None }, false)
+        if !is_write { run.put64(40, got) }
+        return
+    }
     let slot = (addr - fc.layout.MMIO_DEVICES_START) / fc.layout.MMIO_LEN
     let offset = addr % fc.layout.MMIO_LEN
     if !is_write {
@@ -462,8 +762,7 @@ fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, si
             d.wake = true
             if s.kind == .Vsock { d.vsocks[i].reset() }
             if s.kind == .Block { d.blocks[i].reset() }
-            // The other process would go on using the queue: refuse to start again.
-            if s.kind == .Vhost && d.vhosts[i].started { d.vhosts[i].t.status = fc.virtio.FAILED }
+            if s.kind == .Vhost { d.vhosts[i].reset() }
             if s.kind == .Balloon { d.balloons[i].reset() }
             if s.kind == .Net { d.nets[i].starved = false }
             false
@@ -569,6 +868,16 @@ pub fn Devices.save(d: Devices, mut out: Vec<u8>) {
     for r in d.rngs { r.t.save(mut out); r.limiter.save(mut out) }
     for p in d.pmems { p.t.save(mut out); p.limiter.save(mut out) }
     for x in d.mems { x.save(mut out) }
+    for r in d.roots {
+        out.push_u32_le(r.address)
+        // Slots are numbered by when devices came; a restore numbers them by kind.
+        for n in 0..r.ends.len() {
+            out.push_u32_le(d.transport(d.slots[n]).device_type)
+            out.push_u32_le(d.slots[n].index.to_u32())
+            r.ends[n].save(mut out)
+        }
+        for p in r.ports { p.save(mut out) }
+    }
 }
 
 /// Restores freshly opened devices to where `save` found them.
@@ -592,12 +901,21 @@ pub fn Devices.restore(mut d: Devices, mut r: fc.state.Reader, m: fc.mem.GuestMe
     for i in 0..d.vsocks.len() { d.vsocks[i].t.restore(mut r, m)?; d.vsocks[i].announce_reset(m) }
     for i in 0..d.rngs.len() { d.rngs[i].t.restore(mut r, m)?; d.rngs[i].limiter.restore(mut r)? }
     for i in 0..d.pmems.len() {
-        let config = d.pmems[i].t.config.clone()
         d.pmems[i].t.restore(mut r, m)?
-        if d.pmems[i].t.config != config { fail fc.sys.Error { what: "the file of pmem device ${d.pmems[i].id} does not have the size it had when saved" } }
         d.pmems[i].limiter.restore(mut r)?
     }
     for i in 0..d.mems.len() { d.mems[i].restore(mut r, m)? }
+    if d.roots.len() == 0 { return }
+    d.roots[0].address = r.u32()?
+    for _ in 0..d.slots.len() {
+        let kind = r.u32()?
+        let index = r.u32()?.to_u64()
+        let n: u64 = 0
+        while n < d.slots.len() && !(d.transport(d.slots[n]).device_type == kind && d.slots[n].index == index) { n += 1 }
+        if n == d.slots.len() { fail fc.sys.Error { what: "invalid snapshot: it has a PCI device its configuration does not" } }
+        d.roots[0].ends[n].restore(mut r)?
+    }
+    for i in 0..d.roots[0].ports.len() { d.roots[0].ports[i].restore(mut r)? }
 }
 
 /// Looks at every queue of a restored guest, whose last notifications may be lost, and raises

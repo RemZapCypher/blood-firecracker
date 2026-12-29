@@ -52,6 +52,11 @@ pub fn open(id: str, tap_name: str, mac: Option<[u8; 6]>, mtu: Option<u64>, mmds
     }
 }
 
+pub fn Net.close(n: Net) needs { fc.sys.Sys } {
+    let _ = fc.sys.Sys.close(n.tap) ?? -1
+    let _ = fc.sys.Sys.munmap(n.iov.addr, n.iov.len) ?? -1
+}
+
 /// Offers the TAP the offloads the guest accepted.
 pub fn Net.activate(n: Net) needs { fc.sys.Sys } {
     let flags: u64 = 0

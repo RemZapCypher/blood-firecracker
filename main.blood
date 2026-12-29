@@ -21,6 +21,7 @@ const USAGE: str = """
     --module NAME                      log only what comes from modules that start with NAME
     --show-level, --show-log-origin    put the level, or the module, on each line
     --metrics-path FILE                a file or named pipe for metrics
+    --enable-pci                       put devices on a PCI bus instead of virtio-mmio
     --boot-timer                       log how long the guest took to write 123 to 0xc0000000
 
     Called by the name "jailer", this program is the jailer instead: see jailer --help.
@@ -31,7 +32,7 @@ struct Options {
     id: str = "anonymous-instance", sock: str = "/run/firecracker.socket", config: str = "", metadata: str = "",
     filter: str = "", no_filter: bool = false, no_api: bool = false, payload: u64 = 51200, mmds: Option<u64> = .None,
     log: str = "", level: str = "", module: str = "", show_level: bool = false, show_origin: bool = false, metrics: str = "",
-    boot_timer: bool = false, start_us: u64 = 0, start_cpu_us: u64 = 0, parent_cpu_us: u64 = 0,
+    boot_timer: bool = false, pci: bool = false, start_us: u64 = 0, start_cpu_us: u64 = 0, parent_cpu_us: u64 = 0,
 }
 
 fn read_options(args: Vec<str>) -> Options fails { fc.sys.Error } {
@@ -44,6 +45,7 @@ fn read_options(args: Vec<str>) -> Options fails { fc.sys.Error } {
         if name == "--no-seccomp" { o.no_filter = true; continue }
         if name == "--show-level" { o.show_level = true; continue }
         if name == "--show-log-origin" { o.show_origin = true; continue }
+        if name == "--enable-pci" { o.pci = true; continue }
         if name == "--boot-timer" { o.boot_timer = true; continue }
         if i == args.len() { fail fc.sys.Error { what: "argument $name is unknown or needs a value" } }
         let v = args[i].clone()
@@ -118,6 +120,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     try {
         let o = read_options(args)?
         let c = fc.config.new(o.id)
+        c.pci = o.pci
         provide { std.Unsafe } { provide { fc.sys.Sys } { prepare(o, mut c)? } }
         if o.config != "" { let text = read_file(o.config)?; provide { std.Unsafe } { provide { fc.sys.Sys } { c.load(text)? } } }
         c.mmds_limit = o.mmds ?? o.payload

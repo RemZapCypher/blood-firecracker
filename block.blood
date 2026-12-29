@@ -231,6 +231,14 @@ pub fn Block.reset(mut b: Block) needs { fc.sys.Sys, std.Unsafe } {
     b.stalled = false
 }
 
+/// Lets go of the disk, once the kernel is done with it.
+pub fn Block.close(mut b: Block) needs { fc.sys.Sys, std.Unsafe } {
+    b.reset()
+    if b.ring is .Some(r) { r.close() }
+    let _ = fc.sys.Sys.close(b.fd) ?? -1
+    fc.vmdk.close(b.extents)
+}
+
 /// Counts one request that has just run.
 fn Block.count(mut b: Block, w: [fc.sys.Raw], bytes: u64, written: u32, start: u64) needs { std.Unsafe } {
     if written == 0 { b.counts.add(fc.metrics.BLOCK_INVALID_REQS_COUNT, 1); return }

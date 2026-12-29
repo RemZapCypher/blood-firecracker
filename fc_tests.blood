@@ -124,7 +124,7 @@ const JSON: str = r#"{"boot-source":{"kernel_image_path":"k","boot_args":"a=b","
 
 test "configuration puts the root drive first" {
     provide { std.Unsafe } { provide { fc.sys.Sys } {
-        let c = fc.config.parse(JSON, "t")?
+        let c = fc.config.parse(JSON, "t", false)?
         assert c.vcpus == 2
         assert c.drives[0].id == "r"
         assert c.drives[1].id == "data"
@@ -134,7 +134,7 @@ test "configuration puts the root drive first" {
 
 test "configuration refuses what it cannot honour" {
     provide { std.Unsafe } { provide { fc.sys.Sys } {
-        let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"device-passthrough\":[{\"id\":3}]"), "t")
+        let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"device-passthrough\":[{\"id\":3}]"), "t", false)
         let .Err(e) = r else { fail std.NotFound {} }
         assert e.what.contains("passthrough")
     } }
@@ -169,10 +169,10 @@ test "the API configures a microVM before boot" {
 
 test "a saved configuration reads back the same" {
     provide { std.Unsafe } { provide { fc.sys.Sys } {
-        let c = fc.config.parse(JSON, "t")?
+        let c = fc.config.parse(JSON, "t", false)?
         assert send(mut c, "PUT", "/network-interfaces/e", r#"{"iface_id":"e","host_dev_name":"tap0","guest_mac":"06:00:AC:10:00:02","tx_rate_limiter":{"ops":{"size":5,"refill_time":100}}}"#) == "204 "
         assert send(mut c, "PUT", "/vsock", r#"{"guest_cid":3,"uds_path":"v\"s"}"#) == "204 "
-        assert fc.config.parse(c.json(), "t")?.json() == c.json()
+        assert fc.config.parse(c.json(), "t", false)?.json() == c.json()
     } }
 }
 
@@ -405,4 +405,65 @@ test "the built-in filters allow the VMM's calls and no others" {
     assert filtered(f.vmm, 435, []) == 0x50026 // clone3: ENOSYS
     assert filtered(f.vmm, 41, [1, 0x80801, 0]) == ok
     assert filtered(f.vmm, 41, [2, 0x80801, 0]) == trap // AF_INET
+}
+
+test "a PCI function: sizing and moving a BAR, masking interrupts" {
+    let r = fc.pci.new()
+    r.attach(2, 1)?
+    r.add_ports(1)?
+    let at = r.at(1 << 3)
+    assert at == .Some(fc.pci.Place.End(0))
+    assert r.at(3 << 3) is .None
+    let p = fc.pci.Place.End(0)
+    assert r.read(p, 0) == 0x10421af4
+    let base = r.ends[0].base
+    // The driver writes ones to learn the size; the device answers at its old place until enabled.
+    r.write(p, 4, 0, 4, 0xffffffff)
+    assert r.read(p, 4) == 0xfff80004
+    assert r.find(base) == .Some((p, 0))
+    r.write(p, 4, 0, 4, 0xd0000000)
+    r.write(p, 1, 0, 2, 6)
+    assert r.find(0xd0000010) == .Some((p, 0x10))
+    assert r.find(base) is .None
+    // Outside the devices' window a BAR stays where it was.
+    r.write(p, 1, 0, 2, 0)
+    r.write(p, 4, 0, 4, 0x1000000)
+    r.write(p, 1, 0, 2, 2)
+    assert r.find(0xd0000010) == .Some((p, 0x10))
+
+    let out: Vec<fc.pci.Message> = []
+    r.ends[0].write_msix(0x8000, 4, 0xfee00000, mut out)
+    r.ends[0].write_msix(0x8008, 4, 0x41, mut out)
+    r.ends[0].raise(0, mut out)
+    r.ends[0].raise(9, mut out)
+    assert out.len() == 0 && r.ends[0].read_msix(0x48000, 8) == 1
+    r.ends[0].write_msix(0x800c, 4, 0, mut out)
+    assert out.len() == 0
+    r.write(p, r.ends[0].msix / 4, 2, 2, 0x8000)
+    assert r.out == [fc.pci.Message { addr: 0xfee00000, data: 0x41 }]
+    assert r.ends[0].read_msix(0x48000, 8) == 0
+}
+
+test "a root port: plug, ask for removal, let go" {
+    let r = fc.pci.new()
+    r.add_ports(1)?
+    let p = fc.pci.Place.Port(0)
+    let slot = r.ports[0].cap / 4 + 6
+    assert r.free_port() == .Some(0)
+    r.plug(0, 1, 2)?
+    assert r.free_port() is .None && r.at(1 << 8) == .Some(fc.pci.Place.End(0))
+    assert r.read(p, slot) >> 16 == 0x148
+    // Status bits clear when written with 1, all but presence.
+    r.write(p, slot, 2, 2, 0xffff)
+    assert r.read(p, slot) >> 16 == 0x40
+    // The power indicator going off means nothing unless removal was asked for.
+    r.write(p, slot, 0, 2, 0x300)
+    assert !r.ports[0].acked
+    r.write(p, slot, 0, 2, 0x100)
+    r.request_removal(0)
+    assert r.read(p, slot) >> 16 == 0x41
+    r.write(p, slot, 0, 2, 0x300)
+    assert r.ports[0].acked
+    r.remove(0)
+    assert r.free_port() == .Some(0) && r.read(p, slot) >> 16 & 0x40 == 0
 }

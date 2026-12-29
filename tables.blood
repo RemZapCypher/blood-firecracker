@@ -148,7 +148,7 @@ fn aml_device(mut out: Vec<u8>, name: str, body: [u8]) {
 }
 
 /// The DSDT body: the serial port, the keyboard controller and each virtio-mmio device.
-pub fn dsdt_body(slots: Vec<MmioSlot>) -> Vec<u8> {
+pub fn dsdt_body(slots: Vec<MmioSlot>, last_bus: Option<u8>) -> Vec<u8> {
     let out: Vec<u8> = []
     for s in slots {
         let id = s.gsi - fc.layout.GSI_LEGACY_START
@@ -186,6 +186,7 @@ pub fn dsdt_body(slots: Vec<MmioSlot>) -> Vec<u8> {
     aml_name(mut ps2, "_CRS", aml_resources(ps2_res))
     aml_device(mut out, "PS2_", ps2)
     generation_devices(mut out)
+    if last_bus is .Some(n) { pci_bridge(mut out, n) }
     out
 }
 
@@ -242,6 +243,53 @@ fn generation_devices(mut out: Vec<u8>) {
     events.push(0x14)
     events.push_bytes(with_pkg_length(method))
     aml_device(mut out, "GED_", events)
+}
+
+/// A range of 16-bit numbers the PCI bridge hands out: I/O ports (type 1) or buses (type 2).
+fn res_word(mut out: Vec<u8>, kind: u8, flags: u8, first: u16, last: u16) {
+    out.push_bytes([0x88, 13, 0, kind, 0x0c, flags])
+    for v in [0u16, first, last, 0, (last - first).wrapping_add(1)] { out.push_u16_le(v) }
+}
+
+/// The PCI host bridge and everything it hands out, from `devices/pci/pci_segment.rs`.
+fn pci_bridge(mut out: Vec<u8>, last_bus: u8) {
+    let body: Vec<u8> = []
+    aml_name(mut body, "_HID", eisa_id("PNP0A08"))
+    aml_name(mut body, "_CID", eisa_id("PNP0A03"))
+    aml_name(mut body, "_ADR", [0])
+    aml_name(mut body, "_SEG", [0])
+    aml_name(mut body, "_UID", [0])
+    aml_name(mut body, "_CCA", [1])
+    // Method (_OSC, 4) { Return (Arg3) }: the guest may drive whatever it finds, hot-plug above all.
+    body.push_bytes([0x14, 8])
+    body.push_bytes(b"_OSC")
+    body.push_bytes([4, 0xa4, 0x6b])
+    let res: Vec<u8> = []
+    res_word(mut res, 2, 0, 0, last_bus.to_u16())
+    res_io(mut res, 0xcf8, 8)
+    res.push_bytes([0x86, 9, 0, 1])
+    res.push_u32_le(fc.layout.PCI_MMCONFIG_START.to_u32())
+    res.push_u32_le(fc.layout.PCI_MMCONFIG_SIZE.to_u32())
+    // Uncached, writable memory below 4 GiB, and prefetchable memory above it.
+    res.push_bytes([0x87, 23, 0, 0, 0x0c, 1])
+    let low = fc.layout.MMIO_DEVICES_START
+    for v in [0u64, low, fc.layout.PCI_MMCONFIG_START - 1, 0, fc.layout.PCI_MMCONFIG_START - low] { res.push_u32_le(v.to_u32()) }
+    res.push_bytes([0x8a, 43, 0, 0, 0x0c, 7])
+    let high = fc.layout.MMIO64_MEM_START
+    for v in [0u64, high, high * 2 - 1, 0, high] { res.push_u64_le(v) }
+    res_word(mut res, 1, 3, 0, 0xcf7)
+    res_word(mut res, 1, 3, 0xd00, 0xffff)
+    aml_name(mut body, "_CRS", aml_resources(res))
+    aml_device(mut out, "PC00", body)
+}
+
+/// Where the guest finds PCI configuration space, for buses up to `last_bus`.
+fn mcfg_body(last_bus: u8) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_le(0)
+    b.push_u64_le(fc.layout.PCI_MMCONFIG_START)
+    b.push_bytes([0, 0, 0, last_bus, 0, 0, 0, 0])
+    b
 }
 
 // --- ACPI ---
@@ -309,20 +357,25 @@ pub fn rsdp(xsdt: u64) -> Vec<u8> {
     b
 }
 
-/// Writes every table, packed upward from the start of system memory.
-pub fn write(m: fc.mem.GuestMemory, cpus: u8, slots: Vec<MmioSlot>) needs { std.Unsafe } fails { fc.mem.BadAddress } {
+/// Writes every table, packed upward from the start of system memory. With PCI, `last_bus` is the
+/// last bus the guest may find.
+pub fn write(m: fc.mem.GuestMemory, cpus: u8, slots: Vec<MmioSlot>, last_bus: Option<u8>) needs { std.Unsafe } fails { fc.mem.BadAddress } {
     let at = fc.layout.SYSTEM_MEM_START
     at = place(m, at, mp_table(at, cpus))?
     let dsdt = at
-    at = place(m, at, sdt(b"DSDT", 2, b"FCVMDSDT", dsdt_body(slots)))?
+    at = place(m, at, sdt(b"DSDT", 2, b"FCVMDSDT", dsdt_body(slots, last_bus)))?
     let fadt = at
     at = place(m, at, sdt(b"FACP", 6, b"FCVMFADT", fadt_body(dsdt)))?
     let madt = at
     at = place(m, at, sdt(b"APIC", 6, b"FCVMMADT", madt_body(cpus)))?
-    let xsdt = at
     let list: Vec<u8> = []
     list.push_u64_le(fadt)
     list.push_u64_le(madt)
+    if last_bus is .Some(n) {
+        list.push_u64_le(at)
+        at = place(m, at, sdt(b"MCFG", 1, b"FCMVMCFG", mcfg_body(n)))?
+    }
+    let xsdt = at
     let _ = place(m, at, sdt(b"XSDT", 1, b"FCMVXSDT", list))?
     m.write(fc.layout.RSDP_ADDR, rsdp(xsdt))?
 }

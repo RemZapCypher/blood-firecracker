@@ -158,7 +158,7 @@ fn malformed() -> fc.http.Reply { fc.http.fault("An error occurred when deserial
 
 pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply needs { fc.sys.Sys } {
     if read_only(c, r, "Not started") is .Some(reply) { return reply }
-    if r.method != "GET" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
+    if r.method != "GET" && r.method != "DELETE" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
     let (what, id) = target(r.path)
     let j = std.json.Cursor.new(std.bytes.of_str(r.body))
     try {
@@ -185,7 +185,7 @@ pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply
                 return fc.http.fault(if a == "SendCtrlAltDel" || a == "FlushMetrics" { POST_BOOT_ONLY } else { "unknown action $a" })
             },
             "PATCH vm" | "PUT snapshot" | "PATCH drives" | "PATCH network-interfaces" | "PATCH balloon" | "GET balloon"
-                | "PATCH pmem" | "PATCH hotplug" | "GET hotplug" =>
+                | "PATCH pmem" | "PATCH hotplug" | "GET hotplug" | "DELETE drives" | "DELETE network-interfaces" | "DELETE pmem" =>
                 return fc.http.fault(POST_BOOT_ONLY),
             _ => return unknown(r),
         }
@@ -212,10 +212,12 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
     if read_only(c, r, if paused { "Paused" } else { "Running" }) is .Some(reply) { return reply }
     let (what, id) = target(r.path)
     if what == "balloon" && id == "hinting" { return hinting(vm, r) }
-    if r.method != "GET" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
+    if r.method != "GET" && r.method != "DELETE" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
     let j = std.json.Cursor.new(std.bytes.of_str(r.body))
     try {
         match "${r.method} $what" {
+            "PUT drives" | "PUT network-interfaces" | "PUT pmem" => plug(vm, mut c, j, what, id)?,
+            "DELETE drives" | "DELETE network-interfaces" | "DELETE pmem" => unplug(vm, mut c, r.body, what, id)?,
             "PATCH vm" => {
                 let state = j.field("state")?.as_str()?
                 let began = std.perf.now_ns()
@@ -288,8 +290,8 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
                 }
             },
             "GET balloon" => return if id == "statistics" { balloon_stats(vm) } else { unknown(r) },
-            "PUT boot-source" | "PUT machine-config" | "PATCH machine-config" | "PUT drives" | "PUT network-interfaces"
-                | "PUT vsock" | "PUT entropy" | "PUT balloon" | "PUT cpu-config" | "PUT pmem" | "PUT hotplug" | "PUT logger" | "PUT metrics" | "PUT serial" => return fc.http.fault(PRE_BOOT_ONLY),
+            "PUT boot-source" | "PUT machine-config" | "PATCH machine-config"
+                | "PUT vsock" | "PUT entropy" | "PUT balloon" | "PUT cpu-config" | "PUT hotplug" | "PUT logger" | "PUT metrics" | "PUT serial" => return fc.http.fault(PRE_BOOT_ONLY),
             _ => return unknown(r),
         }
         fc.http.ok()
@@ -320,6 +322,63 @@ fn hinting(vm: fc.vmm.Vm, r: fc.http.Request) -> fc.http.Reply needs { fc.kvm.Kv
     }
 }
 
+/// Adds a drive, interface or pmem device to the running microVM.
+fn plug(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, what: str, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
+    if !vm.pci { fail fc.sys.Error { what: "PCI is not enabled" } }
+    match_id(j, match what { "drives" => "drive_id", "pmem" => "id", _ => "iface_id" }, id)?
+    if vm.devices.with({ mut d => d.named(what, id) is .Some(_) }) { fail fc.sys.Error { what: "Device ID in use" } }
+    match what {
+        "drives" => {
+            if j.bool_or("is_root_device", false)? { fail fc.sys.Error { what: "Drive config error: A root block device already exists!" } }
+            if j.opt_str("socket")? is .Some(_) && vm.mem.memfd is .None {
+                fail fc.sys.Error { what: "vhost-user hotplug requires guest memory that a backend can map shared, for example a microVM booted with a vhost-user device" }
+            }
+            c.put_drive(j)?
+        },
+        "pmem" => {
+            if j.bool_or("root_device", false)? { fail fc.sys.Error { what: "Pmem config error: Attempt to add pmem as a second root device" } }
+            c.put_pmem(j)?
+        },
+        _ => c.put_iface(j)?,
+    }
+    try { vm.devices.with { mut d => d.plug(vm.fd, c, what)? } } catch {
+        fc.sys.Error { what: why } => { c.forget(what, id); fail fc.sys.Error { what: why } },
+    }
+    vm.send_messages()
+}
+
+/// Asks the guest to let go of a hot-plugged device, or takes it away at once if `force` is set.
+fn unplug(vm: fc.vmm.Vm, mut c: fc.config.Config, body: str, what: str, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
+    if id == "" { fail fc.sys.Error { what: "The ID cannot be empty." } }
+    let force = false
+    if body != "" {
+        let j = std.json.Cursor.new(std.bytes.of_str(body))
+        fc.config.known(j, ["force"])?
+        force = j.bool_or("force", false)?
+    }
+    if !vm.pci { fail fc.sys.Error { what: "PCI is not enabled" } }
+    let .Some(slot) = vm.devices.with({ mut d => d.named(what, id) }) else { fail fc.sys.Error { what: "Device not found" } }
+    for d in c.drives { if what == "drives" && d.id == id && d.root { fail fc.sys.Error { what: "Cannot unplug root device" } } }
+    for p in c.pmems { if what == "pmem" && p.id == id && p.root { fail fc.sys.Error { what: "Cannot unplug root device" } } }
+    let bus = vm.devices.with { mut d => d.roots[0].ends[slot].bus.to_u64() }
+    if bus == 0 { fail fc.sys.Error { what: "Device '$id' is not removable because it's not plugged to a PCIe root port." } }
+    if force {
+        vm.devices.with { mut d => d.unplug(slot, vm.fd) }
+        c.forget(what, id)
+    } else { vm.devices.with { mut d => d.roots[0].request_removal(bus - 1) } }
+    vm.send_messages()
+}
+
+/// Takes out the devices the guest has let go of.
+fn finish_removals(vm: fc.vmm.Vm, mut c: fc.config.Config) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let gone = vm.devices.with { mut d => d.released() }
+    for (what, id) in gone {
+        vm.devices.with { mut d => if d.named(what, id) is .Some(n) { d.unplug(n, vm.fd) } }
+        c.forget(what, id)
+    }
+    if gone.len() > 0 { vm.send_messages() }
+}
+
 fn update_pmem(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
     for i in 0..c.pmems.len() {
         if c.pmems[i].id != id { continue }
@@ -335,11 +394,12 @@ fn update_pmem(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: s
 fn update_drive(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
     for i in 0..c.drives.len() {
         if c.drives[i].id != id { continue }
-        let at = vm.devices.with { mut d => d.slots[i].index }
+        let slot = vm.devices.with { mut d => d.named("drives", id) ?? 0 }
+        let at = vm.devices.with { mut d => d.slots[slot].index }
         if c.drives[i].socket is .Some(_) {
             fc.config.known(j, ["drive_id"]) ?? { fail fc.sys.Error { what: "Unable to patch the block device: a vhost-user device takes no fields but drive_id" } }
             vm.devices.with { mut d => d.vhosts[at].refresh()? }
-            vm.interrupt(i)
+            vm.interrupt(slot)
             return
         }
         let rates = fc.config.read_rates(j.opt_field("rate_limiter")?, c.drives[i].rates)?
@@ -349,12 +409,12 @@ fn update_drive(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: 
             let m = vm.mem
             vm.devices.with { mut d => d.blocks[at].adopt(m, fd, sectors)? }
             c.drives[i].path = path
-            vm.interrupt(i)
+            vm.interrupt(slot)
         }
         if j.opt_field("rate_limiter")? is .Some(_) {
             c.drives[i].rates = rates
             vm.devices.with { mut d => d.blocks[at].limiter = rates.limiter() }
-            serve(vm, i, 0)
+            serve(vm, slot, 0)
         }
         return
     }
@@ -369,7 +429,7 @@ fn update_iface(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: 
         c.ifaces[i].rx = rx
         c.ifaces[i].tx = tx
         vm.devices.with { mut d => d.nets[i].rx_limiter = rx.limiter(); d.nets[i].tx_limiter = tx.limiter() }
-        serve(vm, c.drives.len() + i, 1)
+        serve(vm, vm.devices.with { mut d => d.slot_of(.Net, i) }, 1)
         return
     }
     fail fc.sys.Error { what: "Network config error: Unable to update the net device: no interface $id" }
@@ -381,8 +441,6 @@ fn serve(vm: fc.vmm.Vm, slot: u64, queue: u64) needs { fc.sys.Sys, fc.kvm.Kvm, s
     let irq = vm.devices.with { mut d => let s = d.slots[slot]; d.notify(s, m, queue, std.perf.now_ns()) }
     if irq { vm.interrupt(slot) }
 }
-
-fn balloon_slot(c: fc.config.Config) -> u64 { c.drives.len() + c.ifaces.len() }
 
 fn update_balloon(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) -> fc.http.Reply needs { fc.sys.Sys, fc.kvm.Kvm } fails { std.json.Bad } {
     let .Some(b) = c.balloon else { return fc.http.fault("Balloon update error: No balloon device found.") }
@@ -397,7 +455,7 @@ fn update_balloon(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id
         if mib > c.mem_mib { return fc.http.fault("Balloon update error: Amount of pages requested cannot be bigger than the guest memory") }
         next.amount_mib = mib
         vm.devices.with { mut d => d.balloons[0].resize(mib) }
-        vm.interrupt(balloon_slot(c))
+        vm.interrupt(vm.devices.with { mut d => d.slot_of(.Balloon, 0) })
     } else { return fc.http.fault("unknown balloon resource $id") }
     c.balloon = .Some(next)
     fc.http.ok()
@@ -462,6 +520,7 @@ fn event_loop(vm: fc.vmm.Vm, mut c: fc.config.Config, mut api: fc.http.Server) n
         for (net, at) in taps { if p.ready(at) != 0 { ready.push(net) } }
         let slots = vm.devices.with { mut d => serve_devices(mut d, p, ready, m, std.perf.now_ns()) }
         for s in slots { vm.interrupt(s) }
+        if vm.pci { finish_removals(vm, mut c) }
         for (fd, r) in api.receive(p) {
             let a = after_boot(vm, mut c, r)
             note(mut c, r, a)
@@ -493,6 +552,7 @@ fn watch_devices(mut d: fc.vmm.Devices, mut p: fc.sys.PollSet, mut taps: Vec<(u6
         if b.limiter.blocked { timeout = 5 }
         if b.completions() is .Some(fd) { let _ = p.add(fd, fc.sys.POLLIN) }
     }
+    for v in d.vhosts { if v.relayed { let _ = p.add(v.call, fc.sys.POLLIN) } }
     for r in d.rngs { if r.limiter.blocked { timeout = 5 } }
     for p in d.pmems { if p.limiter.blocked { timeout = 5 } }
     for b in d.balloons { if b.interval_s > 0 { timeout = std.num.min(timeout, 500) } }
@@ -521,7 +581,8 @@ fn serve_devices(mut d: fc.vmm.Devices, p: fc.sys.PollSet, ready: Vec<u64>, m: f
             .Vsock => d.vsocks[i].poll(p, m, now),
             .Entropy => d.rngs[i].limiter.blocked && d.rngs[i].process(m, now),
             .Pmem => d.pmems[i].limiter.blocked && d.pmems[i].process(m, now),
-            .Mem | .Vhost => false,
+            .Vhost => d.vhosts[i].relay(),
+            .Mem => false,
         }
         if irq { out.push(n) }
     }

@@ -81,3 +81,7 @@ pub fn read(list: Vec<Extent>, dst: fc.sys.Raw, off: u64) -> bool needs { fc.sys
     }
     done == dst.len
 }
+
+pub fn close(extents: Vec<Extent>) needs { fc.sys.Sys } {
+    for e in extents { if e.source is .File(fd, _) { let _ = fc.sys.Sys.close(fd) ?? -1 } }
+}
