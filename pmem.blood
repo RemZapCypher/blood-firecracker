@@ -1,0 +1,69 @@
+/// virtio-pmem: a host file the guest maps straight into its address space, from `devices/virtio/pmem`.
+namespace fc.pmem
+
+const ALIGN: u64 = 2097152
+
+pub struct Pmem {
+    counts: fc.metrics.Counters,
+    t: fc.virtio.Transport, id: str, map: fc.sys.Raw, limiter: fc.limiter.Limiter,
+}
+
+/// Maps `path` and gives it to the guest at `gpa`, in KVM memory slot `slot`.
+pub fn open(vm: i32, slot: u32, gpa: u64, id: str, path: str, read_only: bool, limiter: fc.limiter.Limiter) -> Pmem needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let fd = fc.sys.open(path, if read_only { fc.sys.O_RDONLY } else { fc.sys.O_RDWR })?
+    defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
+    let len = fc.sys.file_size(fd)?
+    if len == 0 { fail fc.sys.Error { what: "Error backing file size is 0" } }
+    let size = (len + ALIGN - 1) / ALIGN * ALIGN
+    if gpa + size > fc.layout.PAST_MMIO64_END { fail fc.sys.Error { what: "no guest address space is left for pmem device $id" } }
+    let prot = if read_only { 1 } else { fc.sys.PROT_RW }
+    // The guest sees whole 2 MiB units. What the file does not fill is memory that nothing keeps.
+    let room = fc.sys.Sys.mmap(0, size, prot, fc.sys.MAP_ANON, -1, 0)
+    if room == std.u64.MAX { fail fc.sys.Error { what: "cannot reserve memory for pmem device $id" } }
+    // MAP_SHARED | MAP_NORESERVE | MAP_FIXED
+    if fc.sys.Sys.mmap(room, len, prot, 0x4011, fd, 0) == std.u64.MAX { fail fc.sys.Error { what: "cannot map $path" } }
+    fc.mem.set_slot(vm, slot, if read_only { 2 } else { 0 }, gpa, room, size)?
+    let config: Vec<u8> = []
+    config.push_u64_le(gpa)
+    config.push_u64_le(size)
+    Pmem {
+        counts: fc.metrics.new(fc.metrics.PMEM), t: fc.virtio.Transport.new(27, 0, move config, 1),
+        id: id.clone(), map: fc.sys.Raw { addr: room, len }, limiter,
+    }
+}
+
+/// The first guest address past this device.
+pub fn Pmem.end(p: Pmem) -> u64 { std.bytes.load_u64_le(p.t.config, 0) + std.bytes.load_u64_le(p.t.config, 8) }
+
+/// Serves flushes; answers whether to interrupt. All that wait are served by one `msync`.
+pub fn Pmem.process(mut p: Pmem, m: fc.mem.GuestMemory, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    if !p.t.is_active() { return false }
+    p.counts.bump("queue_event_count")
+    let q = p.t.queues[0]
+    let served = false
+    let broken = false
+    let result: Option<u32> = .None
+    try {
+        while q.pop(m)? is .Some(c) {
+            if result is .None && !p.limiter.consume(p.map.len, now) {
+                q.unpop()
+                p.counts.bump("rate_limiter_throttled_events")
+                break
+            }
+            let w = fc.virtio.windows(m, c.segs)
+            let good = w.len() >= 2 && !c.segs[0].write && c.segs[1].write && w[0].len == 4 && w[1].len == 4 && w[0].get32(0) == 0
+            if good {
+                // MS_SYNC
+                let r = result ?? { if (fc.sys.Sys.msync(p.map.addr, p.map.len, 4) ?? -1) == 0 { 0u32 } else { std.u32.MAX } }
+                result = .Some(r)
+                w[1].put32(0, r)
+            } else { p.counts.bump("event_fails") }
+            q.push_used(m, c.head, if good { 4 } else { 0 })?
+            served = true
+        }
+    } catch { fc.virtio.BrokenQueue {} => { broken = true } }
+    p.t.queues[0] = q
+    if served { p.t.mark_used() }
+    if broken { p.t.break_down(); p.counts.bump("event_fails") }
+    served || broken
+}

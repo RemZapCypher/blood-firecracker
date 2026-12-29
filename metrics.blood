@@ -160,6 +160,16 @@ pub const INTERRUPTS: str = """
     triggers config_updates
     """
 
+pub const PMEM: str = """
+    activate_fails cfg_fails event_fails queue_event_count rate_limiter_throttled_events rate_limiter_event_count
+    """
+
+pub const MEMORY_HOTPLUG: str = """
+    activate_fails queue_event_fails queue_event_count plug_agg* plug_count plug_bytes plug_fails unplug_agg*
+    unplug_count unplug_bytes unplug_fails unplug_discard_fails unplug_all_agg* unplug_all_count unplug_all_fails
+    state_agg* state_count state_fails
+    """
+
 /// One group's counters. Its owner serializes access.
 pub struct Counters { names: str, now: Vec<u64>, then: Vec<u64> }
 
@@ -189,8 +199,13 @@ fn Counters.find(c: Counters, name: str) -> Option<u64> {
     .None
 }
 
-/// Counts by name, where speed does not matter. A name the group lacks counts nothing.
-pub fn Counters.bump(mut c: Counters, name: str) { if c.find(name) is .Some(at) { c.add(at, 1) } }
+/// Adds `n` by name, where speed does not matter. A name the group lacks counts nothing.
+pub fn Counters.tally(mut c: Counters, name: str, n: u64) { if c.find(name) is .Some(at) { c.add(at, n) } }
+
+pub fn Counters.bump(mut c: Counters, name: str) { c.tally(name, 1) }
+
+/// Records under `name` a latency that began at `start_ns`.
+pub fn Counters.since(mut c: Counters, name: str, start_ns: u64) { if c.find(name) is .Some(at) { c.time(at, (std.perf.now_ns() - start_ns) / 1000) } }
 
 pub fn Counters.set(mut c: Counters, name: str, v: u64) { if c.find(name) is .Some(at) { c.now[at] = v } }
 
@@ -311,6 +326,10 @@ fn report(mut d: fc.vmm.Devices, mut out: str) {
     total = new(NET)
     for i in 0..d.nets.len() { total.include(d.nets[i].counts); out.push(",\"net_${d.nets[i].id}\":${d.nets[i].counts.json()}") }
     out.push(",\"net\":${total.json()}")
+    total = new(PMEM)
+    for i in 0..d.pmems.len() { total.include(d.pmems[i].counts); out.push(",\"pmem_${d.pmems[i].id}\":${d.pmems[i].counts.json()}") }
+    out.push(",\"pmem\":${total.json()}")
+    out.push(",\"memory_hotplug\":${if d.mems.len() > 0 { d.mems[0].counts.json() } else { none(MEMORY_HOTPLUG) }}")
     out.push(",\"balloon\":${if d.balloons.len() > 0 { d.balloons[0].counts.json() } else { none(BALLOON) }}")
     out.push(",\"vsock\":${if d.vsocks.len() > 0 { d.vsocks[0].counts.json() } else { none(VSOCK) }}")
     out.push(",\"entropy\":${if d.rngs.len() > 0 { d.rngs[0].counts.json() } else { none(ENTROPY) }}")

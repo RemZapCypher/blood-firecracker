@@ -14,7 +14,10 @@ pub struct Rates { bandwidth: Rate = Rate {}, ops: Rate = Rate {} }
 pub struct Drive { id: str, path: str, root: bool, read_only: bool, partuuid: Option<str>, cache: str, rates: Rates }
 pub struct Iface { id: str, tap: str, mac: Option<str>, mtu: Option<u64>, rx: Rates, tx: Rates }
 pub struct VsockConfig { cid: u64, path: str }
-pub struct BalloonConfig { amount_mib: u64, deflate_on_oom: bool, interval_s: u64 }
+pub struct BalloonConfig { amount_mib: u64, deflate_on_oom: bool, interval_s: u64, hinting: bool = false, reporting: bool = false }
+pub struct PmemConfig { id: str, path: str, root: bool, read_only: bool, rates: Rates }
+@derive(Copy)
+pub struct HotplugConfig { total_mib: u64, block_mib: u64, slot_mib: u64 }
 
 pub struct Config {
     id: str,
@@ -25,6 +28,8 @@ pub struct Config {
     drives: Vec<Drive>,
     ifaces: Vec<Iface>,
     vsock: Option<VsockConfig> = .None,
+    pmems: Vec<PmemConfig> = [],
+    hotplug: Option<HotplugConfig> = .None,
     balloon: Option<BalloonConfig> = .None,
     entropy: Option<Rates> = .None,
     mmds: Option<fc.mmds.MmdsConfig> = .None,
@@ -49,7 +54,7 @@ pub struct Config {
     boot_timer: Option<(u64, u64)> = .None,
 }
 
-const NOT_YET: [str; 3] = ["memory-hotplug", "pmem", "device-passthrough"]
+const NOT_YET: [str; 1] = ["device-passthrough"]
 
 fn invalid(what: str) -> fc.sys.Error { fc.sys.Error { what: what.clone() } }
 
@@ -121,6 +126,11 @@ fn Config.read(mut c: Config, j: std.json.Cursor) needs { fc.sys.Sys, std.Unsafe
     if j.opt_field("vsock")? is .Some(s) { c.set_vsock(s)? }
     if j.opt_field("balloon")? is .Some(s) { c.set_balloon(s)? }
     if j.opt_field("entropy")? is .Some(s) { c.set_entropy(s)? }
+    if j.opt_field("pmem")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(d) { c.put_pmem(d)? }
+    }
+    if j.opt_field("memory-hotplug")? is .Some(s) { c.set_hotplug(s)? }
     if j.opt_field("mmds-config")? is .Some(s) { c.set_mmds(s)? }
 }
 
@@ -307,6 +317,12 @@ pub fn Config.retarget_drive(mut c: Config, id: str, path: str) fails { fc.sys.E
     fail invalid("the snapshot has no drive $id to override")
 }
 
+/// Points a restored pmem device at another file.
+pub fn Config.retarget_pmem(mut c: Config, id: str, path: str) fails { fc.sys.Error } {
+    for i in 0..c.pmems.len() { if c.pmems[i].id == id { c.pmems[i].path = path.clone(); return } }
+    fail invalid("the snapshot has no pmem device $id to override")
+}
+
 /// Points a restored interface at another TAP.
 pub fn Config.retarget_iface(mut c: Config, id: str, tap: str) fails { fc.sys.Error } {
     for i in 0..c.ifaces.len() { if c.ifaces[i].id == id { c.ifaces[i].tap = tap.clone(); return } }
@@ -347,6 +363,7 @@ pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
         rates: read_rates(j.opt_field("rate_limiter")?, Rates {})?,
     }
     if !is_id(d.id) { fail invalid("invalid drive id ${d.id}") }
+    if d.root { for p in c.pmems { if p.root { fail invalid("Drive config error: A root pmem device already exists!") } } }
     if d.cache != "Unsafe" && d.cache != "Writeback" { fail invalid("cache_type must be Unsafe or Writeback") }
     if j.str_or("io_engine", "Sync")? != "Sync" { fail invalid("io_engine Async is not supported yet") }
     let at = c.drives.len()
@@ -366,6 +383,7 @@ pub fn Config.put_drive(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
 pub fn Config.device_count(c: Config) -> u64 {
     c.drives.len() + c.ifaces.len() + (if c.vsock is .Some(_) { 1 } else { 0 })
         + (if c.balloon is .Some(_) { 1 } else { 0 }) + (if c.entropy is .Some(_) { 1 } else { 0 })
+        + c.pmems.len() + (if c.hotplug is .Some(_) { 1 } else { 0 })
 }
 
 /// The six bytes of a `aa:bb:cc:dd:ee:ff` address.
@@ -419,11 +437,12 @@ pub fn Config.set_vsock(mut c: Config, j: std.json.Cursor) fails { std.json.Bad,
 }
 
 pub fn Config.set_balloon(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
-    known(j, ["amount_mib", "deflate_on_oom", "stats_polling_interval_s"])?
+    known(j, ["amount_mib", "deflate_on_oom", "stats_polling_interval_s", "free_page_hinting", "free_page_reporting"])?
     let amount_mib = j.field("amount_mib")?.as_u64()?
     if amount_mib > c.mem_mib { fail invalid("Balloon config error: Amount of pages requested cannot be bigger than the guest memory") }
     c.balloon = .Some(BalloonConfig {
         amount_mib, deflate_on_oom: j.field("deflate_on_oom")?.as_bool()?, interval_s: j.u64_or("stats_polling_interval_s", 0)?,
+        hinting: j.bool_or("free_page_hinting", false)?, reporting: j.bool_or("free_page_reporting", false)?,
     })
 }
 
@@ -431,6 +450,47 @@ pub fn Config.set_entropy(mut c: Config, j: std.json.Cursor) fails { std.json.Ba
     known(j, ["rate_limiter"])?
     c.entropy = .Some(read_rates(j.opt_field("rate_limiter")?, Rates {})?)
 }
+
+pub fn Config.put_pmem(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["id", "path_on_host", "root_device", "read_only", "rate_limiter"])?
+    let p = PmemConfig {
+        id: j.field("id")?.as_str()?, path: j.field("path_on_host")?.as_str()?, root: j.bool_or("root_device", false)?,
+        read_only: j.bool_or("read_only", false)?, rates: read_rates(j.opt_field("rate_limiter")?, Rates {})?,
+    }
+    if !is_id(p.id) { fail invalid("invalid pmem id ${p.id}") }
+    if p.root {
+        for d in c.drives { if d.root { fail invalid("Pmem config error: Attempt to add pmem as a root device while the root device defined as a block device") } }
+        for o in c.pmems { if o.root && o.id != p.id { fail invalid("Pmem config error: A root pmem device already exist") } }
+    }
+    for i in 0..c.pmems.len() { if c.pmems[i].id == p.id { c.pmems[i] = move p; return } }
+    if c.device_count() >= 17 { fail invalid("too many devices: at most 17") }
+    c.pmems.push(move p)
+}
+
+pub fn Config.set_hotplug(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    known(j, ["total_size_mib", "block_size_mib", "slot_size_mib"])?
+    let h = HotplugConfig { total_mib: j.field("total_size_mib")?.as_u64()?, block_mib: j.u64_or("block_size_mib", 2)?, slot_mib: j.u64_or("slot_size_mib", 128)? }
+    let why = if h.block_mib < 2 { "Block size must not be lower than 2 MiB" }
+        else if h.block_mib.popcount() != 1 { "Block size must be a power of 2" }
+        else if h.slot_mib < 128 { "Slot size must not be lower than 128 MiB" }
+        else if h.slot_mib % h.block_mib != 0 { "Slot size must be a multiple of block size (${h.block_mib} MiB)" }
+        else if h.total_mib < h.slot_mib { "Total size must not be lower than slot size (${h.slot_mib} MiB)" }
+        else if h.total_mib % h.slot_mib != 0 { "Total size must be a multiple of slot size (${h.slot_mib} MiB)" }
+        else if h.total_mib > 524288 { "Total size must not be greater than 524288 MiB" }
+        else { "" }
+    if why != "" { fail invalid("Memory hotplug config error: $why") }
+    c.hotplug = .Some(h)
+}
+
+/// Where guest memory goes. The hotplug region, if there is one, comes last.
+pub fn Config.memory_ranges(c: Config) -> Vec<fc.layout.Range> {
+    let out = fc.layout.memory_regions(c.mem_mib << 20)
+    if c.hotplug is .Some(h) { out.push(fc.layout.Range { start: fc.layout.PAST_MMIO64, size: h.total_mib << 20 }) }
+    out
+}
+
+/// The size of the hotplug region's pieces, 0 without one.
+pub fn Config.hot_slot(c: Config) -> u64 { if c.hotplug is .Some(h) { h.slot_mib << 20 } else { 0 } }
 
 /// The full kernel command line.
 pub fn Config.cmdline(c: Config) -> str {
@@ -444,6 +504,9 @@ pub fn Config.cmdline(c: Config) -> str {
                 .None => out.push(" root=/dev/vda $mode"),
             }
         }
+    }
+    for i in 0..c.pmems.len() {
+        if c.pmems[i].root { out.push(" root=/dev/pmem$i ${if c.pmems[i].read_only { "ro" } else { "rw" }}") }
     }
     for i in 0..c.device_count() {
         let page = 786433 + i // 0xc0001000 >> 12
@@ -489,7 +552,7 @@ pub fn Config.machine_json(c: Config) -> str {
 }
 
 pub fn BalloonConfig.json(b: BalloonConfig) -> str {
-    "{\"amount_mib\":${b.amount_mib},\"deflate_on_oom\":${b.deflate_on_oom},\"stats_polling_interval_s\":${b.interval_s}}"
+    "{\"amount_mib\":${b.amount_mib},\"deflate_on_oom\":${b.deflate_on_oom},\"stats_polling_interval_s\":${b.interval_s},\"free_page_hinting\":${b.hinting},\"free_page_reporting\":${b.reporting}}"
 }
 
 /// The configuration a snapshot carries: how memory was shared is for the next load to say.
@@ -522,6 +585,16 @@ pub fn Config.json(c: Config) -> str {
     if c.vsock is .Some(v) { out.push(",\"vsock\":{\"guest_cid\":${v.cid},\"uds_path\":${quote(v.path)}}") }
     if c.balloon is .Some(b) { out.push(",\"balloon\":${b.json()}") }
     if c.entropy is .Some(r) { out.push(",\"entropy\":{\"rate_limiter\":${r.json()}}") }
+    if c.pmems.len() > 0 {
+        out.push(",\"pmem\":[")
+        for i in 0..c.pmems.len() {
+            let p = c.pmems[i]
+            if i > 0 { out.push(",") }
+            out.push("{\"id\":${quote(p.id)},\"path_on_host\":${quote(p.path)},\"root_device\":${p.root},\"read_only\":${p.read_only},\"rate_limiter\":${p.rates.json()}}")
+        }
+        out.push("]")
+    }
+    if c.hotplug is .Some(h) { out.push(",\"memory-hotplug\":{\"total_size_mib\":${h.total_mib},\"block_size_mib\":${h.block_mib},\"slot_size_mib\":${h.slot_mib}}") }
     if c.mmds is .Some(m) {
         let version = if m.v2 { "V2" } else { "V1" }
         out.push(",\"mmds-config\":{\"version\":\"$version\",\"network_interfaces\":${std.json.encode(m.ifaces)},\"ipv4_address\":${quote(m.address)},\"imds_compat\":${m.imds_compat},\"disable_host_get\":${m.host_get_off}}")

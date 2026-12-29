@@ -226,6 +226,7 @@ pub fn create(vm: fc.vmm.Vm, c: fc.config.Config, path: str, memory: str, diff: 
     defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
     let out = fc.state.start()
     fc.state.put_blob(mut out, std.bytes.of_str(c.json_for_snapshot()))
+    fc.state.put_blob(mut out, vm.mem.plugged())
     let templated = c.templated_msrs()?
     let clock: Option<u64> = .None
     let tscs: Vec<Tsc> = []
@@ -258,7 +259,7 @@ pub fn create(vm: fc.vmm.Vm, c: fc.config.Config, path: str, memory: str, diff: 
 /// What to change between the saved microVM and the one started from it.
 pub struct Load {
     path: str, memory: str, kind: str, huge: str, track: bool = false, realtime: bool = false,
-    taps: Vec<(str, str)>, drives: Vec<(str, str)>, vsock: Option<str> = .None,
+    taps: Vec<(str, str)>, drives: Vec<(str, str)>, pmems: Vec<(str, str)>, vsock: Option<str> = .None,
 }
 
 /// Starts a microVM from a snapshot, paused, and puts its configuration in `c`.
@@ -272,6 +273,7 @@ pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, f
     if !fc.sys.read_exact(fd, file, 0) { fail fc.sys.Error { what: "cannot read ${l.path}" } }
     let r = fc.state.open(file.to_vec())?
     let text = r.blob()?
+    let plugged = r.blob()?
     let next = fc.config.parse(std.bytes.to_str(text) ?? "", c.id)?
     next.metadata = c.metadata.clone()
     next.mmds_limit = c.mmds_limit
@@ -280,24 +282,25 @@ pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, f
     next.track_dirty = l.track
     for (id, tap) in l.taps { next.retarget_iface(id, tap)? }
     for (id, path) in l.drives { next.retarget_drive(id, path)? }
+    for (id, path) in l.pmems { next.retarget_pmem(id, path)? }
     if l.vsock is .Some(path) {
         let .Some(v) = next.vsock else { fail fc.sys.Error { what: "the snapshot has no vsock device to override" } }
         next.vsock = .Some(fc.config.VsockConfig { cid: v.cid, path: path.clone() })
     }
 
-    let bytes = next.mem_mib << 20
+    let ranges = next.memory_ranges()
     if l.huge != "Snapshot" { next.huge_pages = l.huge.clone() }
     next.mem_backend = .Some((l.kind.clone(), l.memory.clone()))
     if l.kind == "File" && next.huge_pages == "2M" {
         fail fc.sys.Error { what: "Cannot restore hugetlbfs backed snapshot by mapping the memory file. Please use the `Uffd` or `SharedMemfd` backend." }
     }
-    let m = if l.kind == "File" { fc.mem.GuestMemory.from_snapshot(bytes, l.memory, l.track, next.huge_pages)? }
-        else { fc.mem.GuestMemory.allocate(bytes, l.track, next.huge_pages, l.kind == "SharedMemfd")? }
+    let m = if l.kind == "File" { fc.mem.GuestMemory.from_snapshot(ranges, next.hot_slot(), l.memory, l.track, next.huge_pages)? }
+        else { fc.mem.GuestMemory.allocate(ranges, next.hot_slot(), l.track, next.huge_pages, l.kind == "SharedMemfd")? }
     if l.kind != "File" { m.share_faults(l.memory)? }
     let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
     let vm = fc.vmm.setup_vm(kvm, fc.template.none().caps)?
-    fc.vmm.attach_memory(vm, m)?
-    let devices = fc.vmm.new_devices(next)?
+    m.attach(vm, plugged)?
+    let devices = fc.vmm.new_devices(next, vm)?
     let vcpus = fc.vmm.new_vcpus(kvm, vm, next.vcpus)?
     let buf = fc.sys.alloc(262144)?
     defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }

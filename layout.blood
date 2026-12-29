@@ -32,7 +32,9 @@ pub const APIC_ADDR: u64 = 0xfee00000
 pub const KVM_TSS_ADDRESS: u64 = 0xfffbd000
 pub const FIRST_ADDR_PAST_32BITS: u64 = 0x100000000
 pub const MMIO64_MEM_START: u64 = 0x4000000000
+/// Hotplug memory and pmem devices go here.
 pub const PAST_MMIO64: u64 = 0x8000000000
+pub const PAST_MMIO64_END: u64 = 0x10000000000
 pub const GSI_KBD: u32 = 1
 pub const GSI_COM1: u32 = 4
 pub const GSI_LEGACY_START: u32 = 5
@@ -57,6 +59,6 @@ pub fn memory_regions(size: u64) -> Vec<Range> {
         out.push(Range { start: FIRST_ADDR_PAST_32BITS, size: mid })
         left -= mid
     }
-    if left > 0 { out.push(Range { start: PAST_MMIO64 + 0x8000000000, size: left }) }
+    if left > 0 { out.push(Range { start: PAST_MMIO64_END, size: left }) }
     out
 }

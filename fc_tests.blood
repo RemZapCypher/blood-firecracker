@@ -134,9 +134,9 @@ test "configuration puts the root drive first" {
 
 test "configuration refuses what it cannot honour" {
     provide { std.Unsafe } { provide { fc.sys.Sys } {
-        let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"pmem\":[{\"id\":3}]"), "t")
+        let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"device-passthrough\":[{\"id\":3}]"), "t")
         let .Err(e) = r else { fail std.NotFound {} }
-        assert e.what.contains("pmem")
+        assert e.what.contains("passthrough")
     } }
 }
 

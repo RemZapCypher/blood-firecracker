@@ -16,13 +16,14 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 - Serial console, i8042 reset and Ctrl+Alt+Del. `/serial` sends the console to a file at a limited rate
 - The logger, and metrics in Firecracker's JSON layout. Fields that nothing here counts stay 0, among
   them the seccomp, signal, MMDS and interrupt groups. The boot timer works too
-- virtio-mmio block, network (TAP, with offloads), vsock, balloon with statistics, and entropy
+- virtio-mmio block, network (TAP, with offloads), vsock, balloon (statistics, free page hinting and
+  reporting), pmem, memory hotplug (virtio-mem), and entropy
 - The metadata service (MMDS), versions 1 and 2
-- Rate limiters on block, network and entropy
+- Rate limiters on block, network, pmem and entropy
 - The API over a Unix socket: configuration, `InstanceStart`, pause and resume, `SendCtrlAltDel`, and
-  updates to drives, network interfaces and the balloon
+  updates to drives, network interfaces, pmem devices, hotplug memory and the balloon
 - Snapshots: full and diff, loaded from a file or through a userfaultfd page fault handler, with
-  overrides for TAPs, drives and the vsock path. The state file is this port's own format: it cannot
+  overrides for TAPs, drives, pmem files and the vsock path. The state file is this port's own format: it cannot
   be exchanged with Firecracker
 - Seccomp filters on every thread, narrower on vCPU threads. `--seccomp-filter` takes Firecracker's JSON
   filter format directly, with an optional `action` per rule, so there is no separate `seccompiler`
@@ -32,9 +33,8 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 
 ## Not ported yet
 
-pmem, memory hotplug, PCI and device hotplug, gdb, vhost-user and
-io_uring block engines, and aarch64. Free page hinting and reporting are missing from the balloon. Guest-initiated I/O runs on the vCPU thread, not
-on a device thread.
+PCI and device hotplug, gdb, vhost-user and io_uring block engines, block discard and multiple queues,
+and aarch64. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
 
 ## Build and run
 
@@ -67,7 +67,7 @@ sudo build/static/jailer --id vm-1 --exec-file build/static/firecracker --uid 12
 
 `blood test` runs the unit tests. `tests/boot.sh` boots real guests, `tests/api.sh` drives one through the API
 with every device attached, `tests/snapshot.sh` saves and restores one, `tests/shape.sh`
-covers CPU templates and kinds of memory, and `tests/jail.sh` boots one in a jail.
+covers CPU templates and kinds of memory, `tests/memory.sh` pmem, hotplug, hinting and reporting, and `tests/jail.sh` boots one in a jail.
 No test needs root, so two things the jailer does are untested: making device nodes and writing cgroup limits. Nor has
 anything run on an AMD host, on 2 MiB pages, or with a built-in CPU template: those need hardware or root.
 The tests read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see

@@ -40,24 +40,95 @@ pub fn Rng.process(mut r: Rng, m: fc.mem.GuestMemory, now: u64) -> bool needs { 
 
 pub const PAGES_PER_MIB: u64 = 256
 
+/// What each of the balloon's queues is for. The optional ones follow each other without gaps.
+@derive(Copy, Eq)
+pub enum Purpose { Inflate, Deflate, Stats, Hinting, Reporting }
+
+/// Free page hinting commands that end a run; higher ones name a run.
+const HINT_STOP: u32 = 0
+const HINT_DONE: u32 = 1
+
 pub struct Balloon {
     counts: fc.metrics.Counters,
-    t: fc.virtio.Transport, amount_mib: u64, deflate_on_oom: bool,
+    t: fc.virtio.Transport, amount_mib: u64,
     /// Seconds between statistics requests; 0 turns the statistics queue off.
     interval_s: u64,
+    purposes: Vec<Purpose>,
     stats: Vec<(u16, u64)>,
     stats_head: Option<u16> = .None,
     next_poll_ns: u64 = 0,
+    /// The hinting command given, the last one that started a run, and the guest's own.
+    host_cmd: u32 = 0, last_cmd: u32 = 0, guest_cmd: Option<u32> = .None,
+    /// Whether to end a run by itself once the guest has told everything.
+    acknowledge: bool = false,
 }
 
-pub fn Balloon.new(amount_mib: u64, deflate_on_oom: bool, interval_s: u64) -> Balloon {
-    let features: u64 = (if interval_s > 0 { 2 } else { 0 }) | (if deflate_on_oom { 4 } else { 0 })
-    let t = fc.virtio.Transport.new(5, features, Vec.filled(8, 0), if interval_s > 0 { 3 } else { 2 })
+pub fn Balloon.new(amount_mib: u64, deflate_on_oom: bool, interval_s: u64, hinting: bool, reporting: bool) -> Balloon {
+    let features: u64 = 0
+    let purposes: Vec<Purpose> = [Purpose.Inflate, Purpose.Deflate]
+    if deflate_on_oom { features |= 4 }
+    if interval_s > 0 { features |= 2; purposes.push(.Stats) }
+    if hinting { features |= 8; purposes.push(.Hinting) }
+    if reporting { features |= 32; purposes.push(.Reporting) }
+    let t = fc.virtio.Transport.new(5, features, Vec.filled(12, 0), purposes.len())
     t.writable_from = 4
     t.writable_to = 8
-    let b = Balloon { counts: fc.metrics.new(fc.metrics.BALLOON), t, amount_mib, deflate_on_oom, interval_s, stats: [] }
+    let b = Balloon { counts: fc.metrics.new(fc.metrics.BALLOON), t, amount_mib, interval_s, purposes, stats: [] }
     b.set_target(amount_mib)
     b
+}
+
+fn Balloon.command(mut b: Balloon, cmd: u32) {
+    b.host_cmd = cmd
+    for i in 0..4 { b.t.config[8 + i] = (cmd >> (i.to_u32() * 8)).to_u8() }
+    b.t.mark_config()
+}
+
+fn Balloon.check_hinting(b: Balloon) fails { fc.sys.Error } {
+    for p in b.purposes { if p == .Hinting { return } }
+    fail fc.sys.Error { what: "Balloon hinting error: free page hinting is not enabled" }
+}
+
+/// Starts a run in which the guest names its free pages; the caller interrupts it.
+pub fn Balloon.start_hinting(mut b: Balloon, acknowledge: bool) fails { fc.sys.Error } {
+    b.check_hinting()?
+    if !b.t.is_active() { fail fc.sys.Error { what: "Balloon hinting error: the device is not active" } }
+    b.last_cmd = std.num.max(b.last_cmd.wrapping_add(1), 2)
+    b.acknowledge = acknowledge
+    b.command(b.last_cmd)
+}
+
+/// Ends the run: the guest may use the pages again.
+pub fn Balloon.stop_hinting(mut b: Balloon) fails { fc.sys.Error } {
+    b.check_hinting()?
+    b.command(HINT_DONE)
+}
+
+pub fn Balloon.hinting_json(b: Balloon) -> str fails { fc.sys.Error } {
+    b.check_hinting()?
+    "{\"host_cmd\":${b.host_cmd},\"guest_cmd\":${if b.guest_cmd is .Some(c) { "$c" } else { "null" }}}"
+}
+
+/// Gives the host the memory of one descriptor, and counts it under `what`.
+fn Balloon.free_segment(mut b: Balloon, m: fc.mem.GuestMemory, s: fc.virtio.Seg, what: str) needs { fc.sys.Sys, std.Unsafe } {
+    b.counts.bump("${what}_count")
+    try {
+        m.discard(s.addr, s.len.to_u64())?
+        b.counts.tally("${what}_freed", s.len.to_u64())
+    } catch { fc.mem.BadAddress { .. } => b.counts.bump("${what}_fails") }
+}
+
+/// Reads one chain of the hinting queue; answers whether the guest has told everything.
+fn Balloon.hint(mut b: Balloon, m: fc.mem.GuestMemory, segs: [fc.virtio.Seg], done: bool) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let ended = done
+    for s in segs {
+        if s.len == 4 {
+            let w = m.window(s.addr, 4) ?? { continue }
+            b.guest_cmd = .Some(w.get32(0))
+            ended = w.get32(0) == HINT_STOP || w.get32(0) == HINT_DONE
+        } else if b.host_cmd > HINT_DONE && (b.guest_cmd ?? 0) == b.host_cmd { b.free_segment(m, s, "free_page_hint") }
+    }
+    ended
 }
 
 fn Balloon.set_target(mut b: Balloon, mib: u64) {
@@ -66,7 +137,7 @@ fn Balloon.set_target(mut b: Balloon, mib: u64) {
     for i in 0..4 { b.t.config[i] = (pages >> (i * 8)).to_u8() }
 }
 
-pub fn Balloon.reset(mut b: Balloon) { b.stats_head = .None; b.stats.clear() }
+pub fn Balloon.reset(mut b: Balloon) { b.stats_head = .None; b.stats.clear(); b.guest_cmd = .None }
 
 /// Asks the guest to grow or shrink the balloon; the caller interrupts it.
 pub fn Balloon.resize(mut b: Balloon, mib: u64) { b.set_target(mib); b.t.mark_config() }
@@ -76,14 +147,21 @@ pub fn Balloon.actual_pages(b: Balloon) -> u64 { b.t.read(0x104, 4) }
 
 pub fn Balloon.process(mut b: Balloon, m: fc.mem.GuestMemory, index: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     if !b.t.is_active() || index >= b.t.queues.len() { return false }
-    b.counts.add([fc.metrics.BALLOON_INFLATE_COUNT, fc.metrics.BALLOON_DEFLATE_COUNT, fc.metrics.BALLOON_STATS_UPDATES_COUNT][index], 1)
+    let purpose = b.purposes[index]
+    match purpose {
+        .Inflate => b.counts.add(fc.metrics.BALLOON_INFLATE_COUNT, 1),
+        .Deflate => b.counts.add(fc.metrics.BALLOON_DEFLATE_COUNT, 1),
+        .Stats => b.counts.add(fc.metrics.BALLOON_STATS_UPDATES_COUNT, 1),
+        _ => {},
+    }
+    let told_all = false
     let q = b.t.queues[index]
     let served = false
     let broken = false
     try {
         while q.pop(m)? is .Some(c) {
             let w = fc.virtio.windows(m, c.segs)
-            if index == 2 {
+            if purpose == .Stats {
                 // The device holds the statistics buffer until it wants fresh numbers.
                 b.stats.clear()
                 for r in w { for i in 0..r.len / 10 { b.stats.push((r.get16(i * 10), r.get64(i * 10 + 2))) } }
@@ -91,13 +169,16 @@ pub fn Balloon.process(mut b: Balloon, m: fc.mem.GuestMemory, index: u64) -> boo
                 b.stats_head = .Some(c.head)
                 continue
             }
-            if index == 0 { for r in w { discard_pages(m, r) } }
+            if purpose == .Inflate { for r in w { discard_pages(m, r) } }
+            if purpose == .Reporting { for g in c.segs { b.free_segment(m, g, "free_page_report") } }
+            if purpose == .Hinting { told_all = b.hint(m, c.segs, told_all) }
             q.push_used(m, c.head, 0)?
             served = true
         }
     } catch { fc.virtio.BrokenQueue {} => { broken = true } }
     b.t.queues[index] = q
     if served { b.t.mark_used() }
+    if told_all && b.acknowledge { b.command(HINT_DONE) }
     if broken { b.t.break_down(); b.counts.add(fc.metrics.BALLOON_EVENT_FAILS, 1) }
     served || broken
 }
@@ -137,10 +218,18 @@ pub fn Balloon.tick(mut b: Balloon, m: fc.mem.GuestMemory, now: u64) -> bool nee
 pub fn Balloon.save(b: Balloon, mut out: Vec<u8>) {
     b.t.save(mut out)
     out.push_u32_le(if b.stats_head is .Some(h) { h.to_u32() } else { std.u32.MAX })
+    for v in [b.host_cmd, b.last_cmd, b.guest_cmd ?? 0] { out.push_u32_le(v) }
+    fc.state.put_flag(mut out, b.guest_cmd is .Some(_))
+    fc.state.put_flag(mut out, b.acknowledge)
 }
 
 pub fn Balloon.restore(mut b: Balloon, mut r: fc.state.Reader, m: fc.mem.GuestMemory) needs { std.Unsafe } fails { fc.sys.Error } {
     b.t.restore(mut r, m)?
     let head = r.u32()?
     b.stats_head = if head == std.u32.MAX { .None } else { .Some(head.to_u16()) }
+    b.host_cmd = r.u32()?
+    b.last_cmd = r.u32()?
+    let guest = r.u32()?
+    b.guest_cmd = if r.flag()? { .Some(guest) } else { .None }
+    b.acknowledge = r.flag()?
 }

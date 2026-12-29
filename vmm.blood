@@ -4,7 +4,7 @@ namespace fc.vmm
 pub const VERSION: str = "1.17.0-dev"
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Block, Net, Balloon, Vsock, Entropy }
+pub enum Kind { Block, Net, Balloon, Vsock, Entropy, Pmem, Mem }
 
 /// Where a virtio-mmio slot's device lives: a kind, and an index into that kind's list.
 @derive(Copy)
@@ -16,6 +16,7 @@ pub struct Devices {
     slots: Vec<Slot>,
     blocks: Vec<fc.block.Block>, nets: Vec<fc.net.Net>, balloons: Vec<fc.misc.Balloon>,
     vsocks: Vec<fc.vsock.Vsock>, rngs: Vec<fc.misc.Rng>,
+    pmems: Vec<fc.pmem.Pmem>, mems: Vec<fc.hotplug.Mem>,
     store: fc.mmds.Store,
     counts: fc.metrics.Counters,
     /// Where the serial port's output goes, and how fast it may.
@@ -86,16 +87,6 @@ fn enable_cap(vm: i32, cap: u64) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys
     let _ = fc.sys.ioctl(vm, fc.kvm.ENABLE_CAP, buf.addr, "cannot enable KVM capability $cap")?
 }
 
-pub fn attach_memory(vm: i32, m: fc.mem.GuestMemory) needs { fc.kvm.Kvm } fails { fc.sys.Error } {
-    for i in 0..m.regions.len() {
-        let r = m.regions[i]
-        let slot = fc.kvm.MemoryRegion { slot: i.to_u32(), gpa: r.gpa, size: r.host.len, host: r.host.addr, flags: if m.dirty is .Some(_) { 1 } else { 0 } }
-        try { let _ = fc.kvm.Kvm.memory_region(vm, fc.kvm.SET_USER_MEMORY_REGION, mut slot)? } catch {
-            std.os.Errno { code } => fail fc.sys.Error { what: "cannot attach guest memory: errno $code" },
-        }
-    }
-}
-
 fn new_store(c: fc.config.Config) -> fc.mmds.Store needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let key = fc.sys.alloc(4096)?
     if (fc.sys.Sys.getrandom(key.addr, 32, 0) ?? 0) != 32 { fail fc.sys.Error { what: "Failed to generate a key" } }
@@ -104,10 +95,11 @@ fn new_store(c: fc.config.Config) -> fc.mmds.Store needs { fc.sys.Sys, std.Unsaf
     s
 }
 
-pub fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+/// Opens every device `c` names, for VM `vm`.
+pub fn new_devices(c: fc.config.Config, vm: i32) -> Devices needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let d = Devices {
         uart: fc.serial.Uart.new(), keyboard: fc.serial.Keyboard.new(),
-        slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [], store: new_store(c)?,
+        slots: [], blocks: [], nets: [], balloons: [], vsocks: [], rngs: [], pmems: [], mems: [], store: new_store(c)?,
         counts: fc.metrics.new(fc.metrics.UART), out_fd: c.serial_fd,
         out_rate: fc.limiter.Bucket.new(c.serial_rate.size, c.serial_rate.burst, c.serial_rate.refill_ms),
     }
@@ -122,7 +114,7 @@ pub fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsaf
     }
     if c.balloon is .Some(b) {
         d.slots.push(Slot { kind: .Balloon, index: 0 })
-        d.balloons.push(fc.misc.Balloon.new(b.amount_mib, b.deflate_on_oom, b.interval_s))
+        d.balloons.push(fc.misc.Balloon.new(b.amount_mib, b.deflate_on_oom, b.interval_s, b.hinting, b.reporting))
     }
     if c.vsock is .Some(v) {
         d.slots.push(Slot { kind: .Vsock, index: 0 })
@@ -131,6 +123,17 @@ pub fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsaf
     if c.entropy is .Some(r) {
         d.slots.push(Slot { kind: .Entropy, index: 0 })
         d.rngs.push(fc.misc.Rng.new(r.limiter()))
+    }
+    let next = fc.layout.PAST_MMIO64 + (if c.hotplug is .Some(h) { h.total_mib << 20 } else { 0 })
+    for x in c.pmems {
+        d.slots.push(Slot { kind: .Pmem, index: d.pmems.len() })
+        let p = fc.pmem.open(vm, fc.mem.PMEM_SLOT + d.pmems.len().to_u32(), next, x.id, x.path, x.read_only, x.rates.limiter())?
+        next = p.end()
+        d.pmems.push(move p)
+    }
+    if c.hotplug is .Some(h) {
+        d.slots.push(Slot { kind: .Mem, index: 0 })
+        d.mems.push(fc.hotplug.new(vm, fc.layout.PAST_MMIO64, h.total_mib, h.block_mib, h.slot_mib))
     }
     d
 }
@@ -143,13 +146,13 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
     let template = c.template(offered)?
     let cpuid = fc.cpuid.templated(offered, template)?
     let vm = setup_vm(kvm, template.caps)?
-    let m = fc.mem.GuestMemory.allocate(c.mem_mib << 20, c.track_dirty, c.huge_pages, c.mem_backend is .Some(_))?
-    attach_memory(vm, m)?
+    let m = fc.mem.GuestMemory.allocate(c.memory_ranges(), c.hot_slot(), c.track_dirty, c.huge_pages, c.mem_backend is .Some(_))?
+    m.attach(vm, [])?
 
     let kernel = fc.loader.load(m, c.kernel)?
     let initrd: Option<fc.layout.Range> = .None
     if c.initrd is .Some(path) { initrd = .Some(fc.loader.load_initrd(m, path)?) }
-    let devices = new_devices(c)?
+    let devices = new_devices(c, vm)?
     let slots: Vec<fc.tables.MmioSlot> = []
     for i in 0..devices.slots.len() {
         slots.push(fc.tables.MmioSlot {
@@ -427,6 +430,8 @@ fn Devices.read(d: Devices, s: Slot, offset: u64, size: u64) -> u64 {
         .Balloon => d.balloons[s.index].t.read(offset, size),
         .Vsock => d.vsocks[s.index].t.read(offset, size),
         .Entropy => d.rngs[s.index].t.read(offset, size),
+        .Pmem => d.pmems[s.index].t.read(offset, size),
+        .Mem => d.mems[s.index].t.read(offset, size),
     }
 }
 
@@ -439,6 +444,8 @@ fn Devices.write(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, offset: u64, si
         .Balloon => d.balloons[i].t.write(m, offset, size, v),
         .Vsock => d.vsocks[i].t.write(m, offset, size, v),
         .Entropy => d.rngs[i].t.write(m, offset, size, v),
+        .Pmem => d.pmems[i].t.write(m, offset, size, v),
+        .Mem => d.mems[i].t.write(m, offset, size, v),
     }
     match event {
         .Nothing | .ConfigWritten => false,
@@ -474,6 +481,12 @@ pub fn Devices.transmit(mut d: Devices, i: u64, m: fc.mem.GuestMemory, now: u64)
     sent || got
 }
 
+/// The virtio-mmio slot of device `index` of `kind`.
+pub fn Devices.slot_of(d: Devices, kind: Kind, index: u64) -> u64 {
+    for i in 0..d.slots.len() { if d.slots[i].kind == kind && d.slots[i].index == index { return i } }
+    0
+}
+
 /// Serves queue `q` of a device; answers whether to interrupt the guest.
 pub fn Devices.notify(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, q: u64, now: u64) -> bool needs { fc.sys.Sys, std.Unsafe } {
     let i = s.index
@@ -493,13 +506,19 @@ pub fn Devices.notify(mut d: Devices, s: Slot, m: fc.mem.GuestMemory, q: u64, no
             if d.nets[i].tx_limiter.blocked { d.wake = true }
             irq
         },
-        .Balloon => { let irq = d.balloons[i].process(m, q); if q == 2 { d.wake = true }; irq },
+        .Balloon => { let irq = d.balloons[i].process(m, q); d.wake = true; irq },
         .Vsock => { d.wake = true; d.vsocks[i].process(m, now) },
         .Entropy => {
             let irq = d.rngs[i].process(m, now)
             if d.rngs[i].limiter.blocked { d.wake = true }
             irq
         },
+        .Pmem => {
+            let irq = d.pmems[i].process(m, now)
+            if d.pmems[i].limiter.blocked { d.wake = true }
+            irq
+        },
+        .Mem => d.mems[i].process(m),
     }
 }
 
@@ -510,6 +529,8 @@ fn Devices.transport(d: Devices, s: Slot) -> view fc.virtio.Transport {
         .Balloon => d.balloons[s.index].t,
         .Vsock => d.vsocks[s.index].t,
         .Entropy => d.rngs[s.index].t,
+        .Pmem => d.pmems[s.index].t,
+        .Mem => d.mems[s.index].t,
     }
 }
 
@@ -521,6 +542,8 @@ pub fn Devices.save(d: Devices, mut out: Vec<u8>) {
     for b in d.balloons { b.save(mut out) }
     for v in d.vsocks { v.t.save(mut out) }
     for r in d.rngs { r.t.save(mut out); r.limiter.save(mut out) }
+    for p in d.pmems { p.t.save(mut out); p.limiter.save(mut out) }
+    for x in d.mems { x.save(mut out) }
 }
 
 /// Restores freshly opened devices to where `save` found them.
@@ -543,6 +566,13 @@ pub fn Devices.restore(mut d: Devices, mut r: fc.state.Reader, m: fc.mem.GuestMe
     for i in 0..d.balloons.len() { d.balloons[i].restore(mut r, m)? }
     for i in 0..d.vsocks.len() { d.vsocks[i].t.restore(mut r, m)?; d.vsocks[i].announce_reset(m) }
     for i in 0..d.rngs.len() { d.rngs[i].t.restore(mut r, m)?; d.rngs[i].limiter.restore(mut r)? }
+    for i in 0..d.pmems.len() {
+        let config = d.pmems[i].t.config.clone()
+        d.pmems[i].t.restore(mut r, m)?
+        if d.pmems[i].t.config != config { fail fc.sys.Error { what: "the file of pmem device ${d.pmems[i].id} does not have the size it had when saved" } }
+        d.pmems[i].limiter.restore(mut r)?
+    }
+    for i in 0..d.mems.len() { d.mems[i].restore(mut r, m)? }
 }
 
 /// Looks at every queue of a restored guest, whose last notifications may be lost, and raises

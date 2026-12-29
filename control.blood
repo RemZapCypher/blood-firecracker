@@ -89,7 +89,7 @@ fn resume_vm(vm: fc.vmm.Vm) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails {
 fn read_load(body: str) -> (fc.snapshot.Load, bool) fails { std.json.Bad, fc.sys.Error } {
     let j = std.json.Cursor.new(std.bytes.of_str(body))
     fc.config.known(j, ["snapshot_path", "mem_file_path", "mem_backend", "enable_diff_snapshots", "track_dirty_pages",
-        "resume_vm", "huge_pages", "network_overrides", "vsock_override", "drive_overrides", "clock_realtime"])?
+        "resume_vm", "huge_pages", "network_overrides", "vsock_override", "drive_overrides", "pmem_overrides", "clock_realtime"])?
     let memory = j.opt_str("mem_file_path")?
     let kind = "File"
     if j.opt_field("mem_backend")? is .Some(b) {
@@ -108,6 +108,7 @@ fn read_load(body: str) -> (fc.snapshot.Load, bool) fails { std.json.Bad, fc.sys
         track: j.bool_or("track_dirty_pages", false)? || j.bool_or("enable_diff_snapshots", false)?,
         realtime: j.bool_or("clock_realtime", false)?,
         taps: read_pairs(j, "network_overrides", "iface_id", "host_dev_name")?,
+        pmems: read_pairs(j, "pmem_overrides", "id", "path_on_host")?,
         drives: read_pairs(j, "drive_overrides", "drive_id", "path_on_host")?,
     }
     (l, j.bool_or("resume_vm", false)?)
@@ -174,6 +175,8 @@ pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply
             "PUT logger" => c.set_logger(j)?,
             "PUT metrics" => c.set_metrics(j)?,
             "PUT serial" => c.set_serial(j)?,
+            "PUT pmem" => { match_id(j, "id", id)?; c.put_pmem(j)? },
+            "PUT hotplug" => { if id == "memory" { c.set_hotplug(j)? } else { return unknown(r) } },
             "PUT mmds" => { if id == "config" { c.set_mmds(j)? } else { c.edit_metadata(r.body, true)? } },
             "PATCH mmds" => c.edit_metadata(r.body, false)?,
             "GET mmds" => return read_mmds(c, c.metadata),
@@ -181,7 +184,8 @@ pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply
                 let a = j.field("action_type")?.as_str()?
                 return fc.http.fault(if a == "SendCtrlAltDel" || a == "FlushMetrics" { POST_BOOT_ONLY } else { "unknown action $a" })
             },
-            "PATCH vm" | "PUT snapshot" | "PATCH drives" | "PATCH network-interfaces" | "PATCH balloon" | "GET balloon" =>
+            "PATCH vm" | "PUT snapshot" | "PATCH drives" | "PATCH network-interfaces" | "PATCH balloon" | "GET balloon"
+                | "PATCH pmem" | "PATCH hotplug" | "GET hotplug" =>
                 return fc.http.fault(POST_BOOT_ONLY),
             _ => return unknown(r),
         }
@@ -206,8 +210,9 @@ fn match_id(j: std.json.Cursor, name: str, id: str) fails { std.json.Bad, fc.sys
 fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
     let paused = vm.gate.paused.load(.SeqCst)
     if read_only(c, r, if paused { "Paused" } else { "Running" }) is .Some(reply) { return reply }
-    if r.method != "GET" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
     let (what, id) = target(r.path)
+    if what == "balloon" && id == "hinting" { return hinting(vm, r) }
+    if r.method != "GET" && r.body == "" { return fc.http.fault("Empty ${r.method} request.") }
     let j = std.json.Cursor.new(std.bytes.of_str(r.body))
     try {
         match "${r.method} $what" {
@@ -249,6 +254,24 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
             },
             "PATCH drives" => { match_id(j, "drive_id", id)?; update_drive(vm, mut c, j, id)? },
             "PATCH network-interfaces" => { match_id(j, "iface_id", id)?; update_iface(vm, mut c, j, id)? },
+            "PATCH pmem" => {
+                match_id(j, "id", id)?
+                fc.config.known(j, ["id", "rate_limiter"])?
+                update_pmem(vm, mut c, j, id)?
+            },
+            "PATCH hotplug" => {
+                if id != "memory" { return unknown(r) }
+                fc.config.known(j, ["requested_size_mib"])?
+                if c.hotplug is .None { return fc.http.fault(NO_HOTPLUG) }
+                let mib = j.field("requested_size_mib")?.as_u64()?
+                let slot = vm.devices.with { mut d => d.mems[0].resize(mib)?; d.slot_of(.Mem, 0) }
+                vm.interrupt(slot)
+            },
+            "GET hotplug" => {
+                if id != "memory" { return unknown(r) }
+                if c.hotplug is .None { return fc.http.fault(NO_HOTPLUG) }
+                return fc.http.data(vm.devices.with { mut d => d.mems[0].status() })
+            },
             "PATCH balloon" => return update_balloon(vm, mut c, j, id)?,
             "GET mmds" => return read_mmds(c, vm.devices.with { mut d => d.store.data.clone() }),
             "PUT mmds" | "PATCH mmds" => {
@@ -266,7 +289,7 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
             },
             "GET balloon" => return if id == "statistics" { balloon_stats(vm) } else { unknown(r) },
             "PUT boot-source" | "PUT machine-config" | "PATCH machine-config" | "PUT drives" | "PUT network-interfaces"
-                | "PUT vsock" | "PUT entropy" | "PUT balloon" | "PUT cpu-config" | "PUT logger" | "PUT metrics" | "PUT serial" => return fc.http.fault(PRE_BOOT_ONLY),
+                | "PUT vsock" | "PUT entropy" | "PUT balloon" | "PUT cpu-config" | "PUT pmem" | "PUT hotplug" | "PUT logger" | "PUT metrics" | "PUT serial" => return fc.http.fault(PRE_BOOT_ONLY),
             _ => return unknown(r),
         }
         fc.http.ok()
@@ -274,6 +297,39 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
         std.json.Bad { .. } => malformed(),
         fc.sys.Error { what } => fc.http.fault(what),
     }
+}
+
+const NO_HOTPLUG: str = "Memory hotplug error: no memory hotplug device is configured"
+
+/// The free page hinting resources, `/balloon/hinting/{start,stop,status}`.
+fn hinting(vm: fc.vmm.Vm, r: fc.http.Request) -> fc.http.Reply needs { fc.kvm.Kvm } {
+    try {
+        let acknowledge = if r.body == "" { true } else { std.json.Cursor.new(std.bytes.of_str(r.body)).bool_or("acknowledge_on_stop", true)? }
+        if vm.devices.with({ mut d => d.balloons.len() == 0 }) { return fc.http.fault("Balloon hinting error: No balloon device found.") }
+        match "${r.method} ${r.path}" {
+            "GET /balloon/hinting/status" => return fc.http.data(vm.devices.with { mut d => d.balloons[0].hinting_json()? }),
+            "PATCH /balloon/hinting/start" => vm.devices.with { mut d => d.balloons[0].start_hinting(acknowledge)? },
+            "PATCH /balloon/hinting/stop" => vm.devices.with { mut d => d.balloons[0].stop_hinting()? },
+            _ => return unknown(r),
+        }
+        vm.interrupt(vm.devices.with { mut d => d.slot_of(.Balloon, 0) })
+        fc.http.ok()
+    } catch {
+        std.json.Bad { .. } => malformed(),
+        fc.sys.Error { what } => fc.http.fault(what),
+    }
+}
+
+fn update_pmem(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
+    for i in 0..c.pmems.len() {
+        if c.pmems[i].id != id { continue }
+        let rates = fc.config.read_rates(j.opt_field("rate_limiter")?, c.pmems[i].rates)?
+        c.pmems[i].rates = rates
+        let slot = vm.devices.with { mut d => d.pmems[i].limiter = rates.limiter(); d.slot_of(.Pmem, i) }
+        serve(vm, slot, 0)
+        return
+    }
+    fail fc.sys.Error { what: "Unable to patch the pmem device: no device $id" }
 }
 
 fn update_drive(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
@@ -321,7 +377,7 @@ fn balloon_slot(c: fc.config.Config) -> u64 { c.drives.len() + c.ifaces.len() }
 
 fn update_balloon(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id: str) -> fc.http.Reply needs { fc.sys.Sys, fc.kvm.Kvm } fails { std.json.Bad } {
     let .Some(b) = c.balloon else { return fc.http.fault("Balloon update error: No balloon device found.") }
-    let next = fc.config.BalloonConfig { amount_mib: b.amount_mib, deflate_on_oom: b.deflate_on_oom, interval_s: b.interval_s }
+    let next = fc.config.BalloonConfig { amount_mib: b.amount_mib, deflate_on_oom: b.deflate_on_oom, interval_s: b.interval_s, hinting: b.hinting, reporting: b.reporting }
     if id == "statistics" {
         let s = j.field("stats_polling_interval_s")?.as_u64()?
         if (s == 0) != (next.interval_s == 0) { return fc.http.fault("Balloon update error: Statistics cannot be enabled/disabled after activation.") }
@@ -339,9 +395,10 @@ fn update_balloon(vm: fc.vmm.Vm, mut c: fc.config.Config, j: std.json.Cursor, id
 }
 
 /// The names of the statistics a balloon driver reports, by tag.
-const STAT_NAMES: [str; 10] = [
+const STAT_NAMES: [str; 16] = [
     "swap_in", "swap_out", "major_faults", "minor_faults", "free_memory", "total_memory",
     "available_memory", "disk_caches", "hugetlb_allocations", "hugetlb_failures",
+    "oom_kill", "alloc_stall", "async_scan", "direct_scan", "async_reclaim", "direct_reclaim",
 ]
 
 fn balloon_stats(vm: fc.vmm.Vm) -> fc.http.Reply {
@@ -425,6 +482,7 @@ fn watch_devices(mut d: fc.vmm.Devices, mut p: fc.sys.PollSet, mut taps: Vec<(u6
     }
     for b in d.blocks { if b.limiter.blocked { timeout = 5 } }
     for r in d.rngs { if r.limiter.blocked { timeout = 5 } }
+    for p in d.pmems { if p.limiter.blocked { timeout = 5 } }
     for b in d.balloons { if b.interval_s > 0 { timeout = std.num.min(timeout, 500) } }
     timeout
 }
@@ -446,6 +504,8 @@ fn serve_devices(mut d: fc.vmm.Devices, p: fc.sys.PollSet, ready: Vec<u64>, m: f
             .Balloon => d.balloons[i].tick(m, now),
             .Vsock => d.vsocks[i].poll(p, m, now),
             .Entropy => d.rngs[i].limiter.blocked && d.rngs[i].process(m, now),
+            .Pmem => d.pmems[i].limiter.blocked && d.pmems[i].process(m, now),
+            .Mem => false,
         }
         if irq { out.push(n) }
     }

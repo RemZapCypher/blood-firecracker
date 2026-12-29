@@ -89,6 +89,8 @@ pub const DEFAULT: str = r#"{
       {"syscall": "munmap"},
       {"syscall": "mremap"},
       {"syscall": "madvise"},
+      {"syscall": "msync"},
+      {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 1075883590}], "comment": "KVM_SET_USER_MEMORY_REGION"},
       {"syscall": "brk"},
       {"syscall": "rt_sigaction", "args": [{"index": 0, "type": "dword", "op": "eq", "val": 33}], "comment": "libc's own signal, for its threads"},
       {"syscall": "poll"},
@@ -168,6 +170,8 @@ pub const DEFAULT: str = r#"{
       {"syscall": "munmap"},
       {"syscall": "mremap"},
       {"syscall": "madvise"},
+      {"syscall": "msync"},
+      {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 1075883590}], "comment": "KVM_SET_USER_MEMORY_REGION"},
       {"syscall": "brk"}
     ]
   }

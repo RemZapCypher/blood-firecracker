@@ -44,6 +44,7 @@ pub shareable extern service Sys {
     fn send(fd: i32, buf: u64, n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
     fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
     fn munmap(addr: u64, len: u64) -> i32 fails { std.os.Errno } = "munmap"
+    fn msync(addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "msync"
     fn mincore(addr: u64, len: u64, out: u64) -> i32 fails { std.os.Errno } = "mincore"
     fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"

@@ -1,0 +1,164 @@
+/// virtio-mem: memory the guest takes and gives back block by block, from `devices/virtio/mem`.
+namespace fc.hotplug
+
+const MIB: u64 = 1048576
+const PLUG: u16 = 0
+const UNPLUG: u16 = 1
+const UNPLUG_ALL: u16 = 2
+const STATE: u16 = 3
+const ACK: u16 = 0
+const ERROR: u16 = 3
+
+pub struct Mem {
+    counts: fc.metrics.Counters,
+    t: fc.virtio.Transport, vm: i32, base: u64, total: u64, block: u64, slot: u64,
+    usable: u64 = 0, requested: u64 = 0,
+    plugged: Vec<bool>,
+}
+
+pub fn new(vm: i32, base: u64, total_mib: u64, block_mib: u64, slot_mib: u64) -> Mem {
+    // VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE
+    let d = Mem {
+        counts: fc.metrics.new(fc.metrics.MEMORY_HOTPLUG), t: fc.virtio.Transport.new(24, 2, Vec.filled(56, 0), 1),
+        vm, base, total: total_mib * MIB, block: block_mib * MIB, slot: slot_mib * MIB, plugged: Vec.filled(total_mib / block_mib, false),
+    }
+    d.publish()
+    d
+}
+
+fn Mem.plugged_size(d: Mem) -> u64 {
+    let n: u64 = 0
+    for p in d.plugged { if p { n += d.block } }
+    n
+}
+
+/// Rewrites the config space, a `struct virtio_mem_config`.
+fn Mem.publish(mut d: Mem) {
+    let c: Vec<u8> = []
+    for v in [d.block, 0, d.base, d.total, d.usable, d.plugged_size(), d.requested] { c.push_u64_le(v) }
+    d.t.config = move c
+}
+
+pub fn Mem.status(d: Mem) -> str {
+    "{\"block_size_mib\":${d.block / MIB},\"total_size_mib\":${d.total / MIB},\"slot_size_mib\":${d.slot / MIB},\"plugged_size_mib\":${d.plugged_size() / MIB},\"requested_size_mib\":${d.requested / MIB}}"
+}
+
+/// Asks the guest to have `mib` of this memory; the caller interrupts it.
+pub fn Mem.resize(mut d: Mem, mib: u64) fails { fc.sys.Error } {
+    if !d.t.is_active() { fail fc.sys.Error { what: "Memory hotplug update error: the device is not active" } }
+    if mib * MIB % d.block != 0 || mib * MIB > d.total { fail fc.sys.Error { what: "Memory hotplug update error: Invalid requested size: $mib MiB" } }
+    d.requested = mib * MIB
+    // It shrinks again only when the guest unplugs everything.
+    d.usable = std.num.max(d.usable, (d.requested + d.slot - 1) / d.slot * d.slot)
+    d.publish()
+    d.t.mark_config()
+}
+
+/// The blocks a request names, if all are in the usable region.
+fn Mem.blocks(d: Mem, addr: u64, count: u64) -> Option<(u64, u64)> {
+    if addr < d.base || addr % d.block != 0 || count == 0 { return .None }
+    let first = (addr - d.base) / d.block
+    let usable = d.usable / d.block
+    if first >= usable || count > usable - first { return .None }
+    .Some((first, first + count))
+}
+
+fn Mem.count(d: Mem, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if d.plugged[i] { n += 1 } }
+    n
+}
+
+/// Plugs or unplugs blocks, one KVM memory slot at a time. KVM has a slot while any of its blocks
+/// is plugged; the guest can no longer reach a slot when its blocks go back to the host.
+fn Mem.change(mut d: Mem, m: fc.mem.GuestMemory, from: u64, to: u64, on: bool) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let per_slot = d.slot / d.block
+    let at = from
+    while at < to {
+        let s = at / per_slot
+        let end = std.num.min(to, (s + 1) * per_slot)
+        if on { m.plug(d.vm, s, true)? } else if d.count(at, end) > 0 {
+            try { m.discard(d.base + at * d.block, (end - at) * d.block)? } catch { fc.mem.BadAddress { .. } => d.counts.bump("unplug_discard_fails") }
+        }
+        for i in at..end { d.plugged[i] = on }
+        if !on && d.count(s * per_slot, (s + 1) * per_slot) == 0 { m.plug(d.vm, s, false)? }
+        at = end
+    }
+}
+
+/// Answers a request with a response type and, for STATE, the state.
+fn Mem.serve(mut d: Mem, m: fc.mem.GuestMemory, kind: u16, addr: u64, count: u64) -> (u16, u16) needs { fc.sys.Sys, std.Unsafe } {
+    let start = std.perf.now_ns()
+    let name = match kind {
+        PLUG => "plug",
+        UNPLUG => "unplug",
+        UNPLUG_ALL => "unplug_all",
+        STATE => "state",
+        _ => return (ERROR, 0),
+    }
+    d.counts.bump("${name}_count")
+    let ok = false
+    let state: u16 = 0
+    try {
+        if kind == UNPLUG_ALL {
+            d.change(m, 0, d.plugged.len(), false)?
+            d.usable = 0
+            ok = true
+        } else if d.blocks(addr, count) is .Some((from, to)) {
+            let had = d.count(from, to)
+            if kind == STATE { state = if had == count { 0 } else if had == 0 { 1 } else { 2 }; ok = true }
+            else if kind == PLUG && had == 0 && d.plugged_size() + count * d.block <= d.requested { d.change(m, from, to, true)?; ok = true }
+            else if kind == UNPLUG && had == count { d.change(m, from, to, false)?; ok = true }
+        }
+    } catch { fc.sys.Error { .. } => { ok = false } }
+    d.publish()
+    if ok && (kind == PLUG || kind == UNPLUG) { d.counts.tally("${name}_bytes", count * d.block) }
+    if !ok { d.counts.bump("${name}_fails") }
+    d.counts.since("${name}_agg", start)
+    (if ok { ACK } else { ERROR }, state)
+}
+
+pub fn Mem.process(mut d: Mem, m: fc.mem.GuestMemory) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    if !d.t.is_active() { return false }
+    d.counts.bump("queue_event_count")
+    let served = false
+    let broken = false
+    try {
+        while true {
+            // `serve` changes the device, so the queue goes back after each request.
+            let q = d.t.queues[0]
+            let .Some(c) = q.pop(m)? else { break }
+            let w = fc.virtio.windows(m, c.segs)
+            // struct virtio_mem_req and virtio_mem_resp.
+            if w.len() < 2 || c.segs[0].write || !c.segs[1].write || w[0].len < 24 || w[1].len < 10 { fail fc.virtio.BrokenQueue {} }
+            let (answer, state) = d.serve(m, w[0].get16(0), w[0].get64(8), w[0].get16(16).to_u64())
+            w[1].put64(0, answer.to_u64())
+            w[1].put16(8, state)
+            q.push_used(m, c.head, 10)?
+            d.t.queues[0] = q
+            served = true
+        }
+    } catch { fc.virtio.BrokenQueue {} => { broken = true } }
+    if served { d.t.mark_used() }
+    if broken { d.t.break_down(); d.counts.bump("queue_event_fails") }
+    served || broken
+}
+
+pub fn Mem.save(d: Mem, mut out: Vec<u8>) {
+    d.t.save(mut out)
+    out.push_u64_le(d.usable)
+    out.push_u64_le(d.requested)
+    let bits: Vec<u8> = []
+    for p in d.plugged { bits.push(if p { 1 } else { 0 }) }
+    fc.state.put_blob(mut out, bits)
+}
+
+pub fn Mem.restore(mut d: Mem, mut r: fc.state.Reader, m: fc.mem.GuestMemory) needs { std.Unsafe } fails { fc.sys.Error } {
+    d.t.restore(mut r, m)?
+    d.usable = std.num.min(r.u64()?, d.total)
+    d.requested = std.num.min(r.u64()?, d.total)
+    let bits = r.blob()?
+    if bits.len() != d.plugged.len() { fail fc.sys.Error { what: "invalid snapshot: hotplug memory does not match its configuration" } }
+    for i in 0..bits.len() { d.plugged[i] = bits[i] != 0 }
+    d.publish()
+}
