@@ -1,0 +1,163 @@
+/// The host calls the VMM makes, and `Raw`, the one bounds-checked window onto raw memory that
+/// guest RAM, `kvm_run` pages and ioctl buffers all go through.
+namespace fc.sys
+
+pub const O_RDONLY: i32 = 0
+pub const O_RDWR: i32 = 2
+pub const O_CLOEXEC: i32 = 524288
+pub const PROT_RW: i32 = 3
+pub const MAP_SHARED: i32 = 1
+/// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE`, what guest RAM and scratch buffers use.
+pub const MAP_ANON: i32 = 16418
+pub const SEEK_END: i32 = 2
+pub const POLLIN: i16 = 1
+
+/// A failed step: what was being done, and why it failed.
+@derive(Show)
+pub struct Error { what: str }
+
+@repr(C) @derive(Copy)
+pub struct PollFd { fd: i32, events: i16, revents: i16 = 0 }
+
+/// libc, with every pointer passed as an address taken from a checked `Raw`.
+pub shareable extern service Sys {
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn ioctl(fd: i32, req: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl"
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn pread(fd: i32, buf: u64, n: u64, off: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn pwrite(fd: i32, buf: u64, n: u64, off: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    fn read(fd: i32, buf: u64, n: u64) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn poll(mut fds: PollFd, n: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync"
+    fn tcgetattr(fd: i32, termios: u64) -> i32 fails { std.os.Errno } = "tcgetattr"
+    fn tcsetattr(fd: i32, how: i32, termios: u64) -> i32 fails { std.os.Errno } = "tcsetattr"
+    fn exit_now(code: i32) = "_exit"
+}
+
+/// `len` bytes of mapped memory at `addr`. Every access is checked against `len` and traps
+/// outside it, so code that handles guest-chosen offsets must check them first.
+@derive(Copy)
+pub struct Raw { addr: u64, len: u64 }
+
+/// Whether `n` bytes at `off` lie inside the window.
+pub fn Raw.has(r: Raw, off: u64, n: u64) -> bool { off <= r.len && n <= r.len - off }
+
+/// The address of `n` bytes at `off`.
+pub fn Raw.at(r: Raw, off: u64, n: u64) -> u64 {
+    assert r.has(off, n)
+    r.addr + off
+}
+
+pub fn Raw.sub(r: Raw, off: u64, n: u64) -> Raw { Raw { addr: r.at(off, n), len: n } }
+
+pub fn Raw.get8(r: Raw, off: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(r.at(off, 1)).read()
+}
+pub fn Raw.get16(r: Raw, off: u64) -> u16 needs { std.Unsafe } {
+    r.get8(off).to_u16() | (r.get8(off + 1).to_u16() << 8)
+}
+pub fn Raw.get32(r: Raw, off: u64) -> u32 needs { std.Unsafe } {
+    r.get16(off).to_u32() | (r.get16(off + 2).to_u32() << 16)
+}
+pub fn Raw.get64(r: Raw, off: u64) -> u64 needs { std.Unsafe } {
+    r.get32(off).to_u64() | (r.get32(off + 4).to_u64() << 32)
+}
+pub fn Raw.put8(r: Raw, off: u64, v: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(r.at(off, 1)).write(v)
+}
+pub fn Raw.put16(r: Raw, off: u64, v: u16) needs { std.Unsafe } {
+    r.put8(off, v.to_u8())
+    r.put8(off + 1, (v >> 8).to_u8())
+}
+pub fn Raw.put32(r: Raw, off: u64, v: u32) needs { std.Unsafe } {
+    r.put16(off, v.to_u16())
+    r.put16(off + 2, (v >> 16).to_u16())
+}
+pub fn Raw.put64(r: Raw, off: u64, v: u64) needs { std.Unsafe } {
+    r.put32(off, v.to_u32())
+    r.put32(off + 4, (v >> 32).to_u32())
+}
+/// A single 16-bit load or store at an aligned address, for ring indexes the guest races on.
+pub fn Raw.load16(r: Raw, off: u64) -> u16 needs { std.Unsafe } {
+    let v = std.ffi.MutPtr.from_raw<u16>(r.at(off, 2)).read()
+    std.sync.fence(.SeqCst)
+    v
+}
+pub fn Raw.store16(r: Raw, off: u64, v: u16) needs { std.Unsafe } {
+    std.sync.fence(.SeqCst)
+    std.ffi.MutPtr.from_raw<u16>(r.at(off, 2)).write(v)
+    std.sync.fence(.SeqCst)
+}
+pub fn Raw.put_bytes(r: Raw, off: u64, src: [u8]) needs { std.Unsafe } {
+    let _ = r.at(off, src.len())
+    for i in 0..src.len() { r.put8(off + i, src[i]) }
+}
+
+/// Zeroed anonymous memory.
+pub fn alloc(len: u64) -> Raw needs { Sys } fails { Error } {
+    let addr = Sys.mmap(0, len, PROT_RW, MAP_ANON, -1, 0)
+    if addr == std.u64.MAX { fail Error { what: "cannot map $len bytes of memory" } }
+    Raw { addr, len }
+}
+
+/// Opens `path`, naming it in the failure.
+pub fn open(path: str, flags: i32) -> i32 needs { Sys } fails { Error } {
+    try {
+        provide { std.mem.Arena } { Sys.open(std.ffi.CStr.from_str(path)?, flags | O_CLOEXEC, 0)? }
+    } catch {
+        std.os.Errno { code } => fail Error { what: "cannot open $path: ${std.os.Errno { code }.message()}" },
+        std.Malformed { .. } => fail Error { what: "path $path contains a NUL byte" },
+    }
+}
+
+/// An ioctl whose failure is reported as `what`; interrupted calls are retried.
+pub fn ioctl(fd: i32, req: u64, arg: u64, what: str) -> i32 needs { Sys } fails { Error } {
+    while true {
+        try { return Sys.ioctl(fd, req, arg)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EINTR {
+                    fail Error { what: "$what: ${std.os.Errno { code }.message()}" }
+                }
+            },
+        }
+    }
+    0
+}
+
+pub fn file_size(fd: i32) -> u64 needs { Sys } fails { Error } {
+    try { Sys.lseek(fd, 0, SEEK_END)?.to_u64() } catch {
+        std.os.Errno { .. } => fail Error { what: "cannot read the file size" },
+    }
+}
+
+/// Reads exactly `dst.len` bytes at `off`, or answers false on a short file or an error.
+pub fn read_exact(fd: i32, dst: Raw, off: u64) -> bool needs { Sys } {
+    let done: u64 = 0
+    while done < dst.len {
+        try {
+            let n = Sys.pread(fd, dst.addr + done, dst.len - done, (off + done).to_i64())?
+            if n == 0 { return false }
+            done += n.to_u64()
+        } catch {
+            std.os.Errno { code } => { if code != std.os.EINTR { return false } },
+        }
+    }
+    true
+}
+
+pub fn write_exact(fd: i32, src: Raw, off: u64) -> bool needs { Sys } {
+    let done: u64 = 0
+    while done < src.len {
+        try {
+            let n = Sys.pwrite(fd, src.addr + done, src.len - done, (off + done).to_i64())?
+            if n == 0 { return false }
+            done += n.to_u64()
+        } catch {
+            std.os.Errno { code } => { if code != std.os.EINTR { return false } },
+        }
+    }
+    true
+}

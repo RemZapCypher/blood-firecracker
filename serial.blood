@@ -1,0 +1,140 @@
+/// A 16550A UART at COM1 and the i8042 controller the guest resets through, from
+/// `devices/legacy/{serial,i8042}.rs` and the `vm-superio` crate. Both are pure state machines:
+/// they answer what to emit and whether to interrupt, and the VMM does it.
+namespace fc.serial
+
+const FIFO: u64 = 64
+
+pub struct Uart {
+    ier: u8 = 0, lcr: u8 = 3, mcr: u8 = 8, scr: u8 = 0, dll: u8 = 12, dlm: u8 = 0,
+    thr_pending: bool = false,
+    rx: Vec<u8>,
+}
+
+/// What a register write asks of the VMM.
+@derive(Copy, Eq, Show)
+pub struct Effect { out: Option<u8> = .None, irq: bool = false }
+
+pub fn Uart.new() -> Uart { Uart { rx: [] } }
+
+/// How many input bytes fit now.
+pub fn Uart.room(u: Uart) -> u64 { FIFO - u.rx.len() }
+
+/// Queues host input; answers whether to interrupt the guest.
+pub fn Uart.receive(mut u: Uart, data: [u8]) -> bool {
+    for b in data { if u.rx.len() < FIFO { u.rx.push(b) } }
+    u.ier & 1 != 0 && u.rx.len() > 0
+}
+
+pub fn Uart.read(mut u: Uart, reg: u64) -> u8 {
+    let dlab = u.lcr & 0x80 != 0
+    match reg {
+        0 => {
+            if dlab { return u.dll }
+            if u.rx.len() == 0 { return 0 }
+            let b = u.rx[0]
+            u.rx = u.rx.slice(1, u.rx.len())
+            b
+        },
+        1 => if dlab { u.dlm } else { u.ier },
+        2 => {
+            if u.rx.len() > 0 && u.ier & 1 != 0 { return 0xc4 }
+            if u.thr_pending { u.thr_pending = false; return 0xc2 }
+            0xc1
+        },
+        3 => u.lcr,
+        4 => u.mcr,
+        5 => if u.rx.len() > 0 { 0x61 } else { 0x60 },
+        6 => if u.mcr & 0x10 == 0 { 0xb0 } else {
+            ((u.mcr & 2) << 3) | ((u.mcr & 1) << 5) | ((u.mcr & 0xc) << 4)
+        },
+        _ => u.scr,
+    }
+}
+
+pub fn Uart.write(mut u: Uart, reg: u64, v: u8) -> Effect {
+    let dlab = u.lcr & 0x80 != 0
+    match reg {
+        0 => {
+            if dlab { u.dll = v; return Effect {} }
+            if u.mcr & 0x10 != 0 { return Effect { irq: u.receive([v]) } }
+            u.thr_pending = u.ier & 2 != 0
+            return Effect { out: .Some(v), irq: u.thr_pending }
+        },
+        1 => {
+            if dlab { u.dlm = v; return Effect {} }
+            let enabled = v & 2 != 0 && u.ier & 2 == 0
+            u.ier = v & 15
+            if enabled { u.thr_pending = true }
+            if v & 2 == 0 { u.thr_pending = false }
+            return Effect { irq: enabled || (v & 1 != 0 && u.rx.len() > 0) }
+        },
+        3 => u.lcr = v,
+        4 => u.mcr = v,
+        7 => u.scr = v,
+        _ => {},
+    }
+    Effect {}
+}
+
+const DATA_AVAIL: u8 = 1
+const CMD_DATA: u8 = 8
+
+pub struct Keyboard { status: u8 = 0x10, control: u8 = 5, outp: u8 = 0, cmd: u8 = 0, buf: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub enum KeyEffect { Nothing, Interrupt, Reset }
+
+pub fn Keyboard.new() -> Keyboard { Keyboard { buf: [] } }
+
+fn Keyboard.reply(mut k: Keyboard, b: u8) {
+    k.buf.clear()
+    k.buf.push(b)
+    k.status |= DATA_AVAIL
+}
+
+fn Keyboard.irq(k: Keyboard) -> KeyEffect { if k.control & 1 != 0 { .Interrupt } else { .Nothing } }
+
+/// Queues Ctrl+Alt+Del; answers false when the buffer lacks room for its four bytes.
+pub fn Keyboard.ctrl_alt_del(mut k: Keyboard) -> bool {
+    if k.buf.len() > 12 { return false }
+    k.buf.push_bytes([0x14, 0x11, 0xe0, 0x71])
+    k.status |= DATA_AVAIL
+    true
+}
+
+/// Reads port 0x60 (`offset` 0) or 0x64 (`offset` 4).
+pub fn Keyboard.read(mut k: Keyboard, offset: u64) -> (u8, KeyEffect) {
+    if offset == 4 { return (k.status, .Nothing) }
+    if offset != 0 || k.buf.len() == 0 { return (0, .Nothing) }
+    let b = k.buf[0]
+    k.buf = k.buf.slice(1, k.buf.len())
+    if k.buf.len() == 0 { k.status &= 0xfe; return (b, .Nothing) }
+    (b, k.irq())
+}
+
+pub fn Keyboard.write(mut k: Keyboard, offset: u64, v: u8) -> KeyEffect {
+    if offset == 4 {
+        match v {
+            0xfe => return .Reset,
+            0x20 => { let c = k.control; k.reply(c) },
+            0xd0 => { let o = k.outp; k.reply(o) },
+            0x60 | 0xd1 => {
+                if v == 0x60 { k.buf.clear(); k.status &= 0xfe }
+                k.status |= CMD_DATA
+                k.cmd = v
+            },
+            _ => {},
+        }
+        return .Nothing
+    }
+    if offset != 0 { return .Nothing }
+    if k.status & CMD_DATA != 0 {
+        if k.cmd == 0x60 { k.control = v }
+        if k.cmd == 0xd1 { k.outp = v }
+        k.status &= 0xf7
+        return .Nothing
+    }
+    k.reply(0xfa)
+    k.irq()
+}

@@ -1,0 +1,28 @@
+/// The host terminal: raw mode for the guest's console, and the VMM's own messages.
+namespace fc.console
+
+/// The terminal settings to restore, if standard input is a terminal.
+@derive(Copy)
+pub struct Saved { termios: Option<fc.sys.Raw> }
+
+/// Puts a terminal on standard input into raw mode.
+pub fn raw_mode() -> Saved needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let saved = fc.sys.alloc(4096)?
+    let raw = fc.sys.alloc(4096)?
+    if (fc.sys.Sys.tcgetattr(0, saved.addr) ?? -1) != 0 { return Saved { termios: .None } }
+    let _ = fc.sys.Sys.tcgetattr(0, raw.addr) ?? -1
+    // struct termios: c_iflag, c_oflag, c_cflag, c_lflag. Output processing stays on.
+    raw.put32(0, raw.get32(0) & (std.u32.MAX ^ 0x5eb))
+    raw.put32(12, raw.get32(12) & (std.u32.MAX ^ 0x804b))
+    let _ = fc.sys.Sys.tcsetattr(0, 0, raw.addr) ?? -1
+    Saved { termios: .Some(saved) }
+}
+
+pub fn Saved.restore(s: Saved) needs { fc.sys.Sys } {
+    if s.termios is .Some(t) { let _ = fc.sys.Sys.tcsetattr(0, 0, t.addr) ?? -1 }
+}
+
+/// Writes one guest console byte.
+pub fn put(b: u8) needs { fc.sys.Sys } { let _ = fc.sys.Sys.write(1, [b]) ?? -1 }
+
+pub fn log(s: str) needs { fc.sys.Sys } { let _ = fc.sys.Sys.write(2, std.bytes.of_str("firecracker: $s\n")) ?? -1 }

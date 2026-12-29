@@ -1,0 +1,122 @@
+/// The `--config-file` JSON, the parts of it this VMM supports. A section it does not support is
+/// refused when set, never silently ignored.
+namespace fc.config
+
+pub const DEFAULT_CMDLINE: str = "reboot=k panic=1 nomodule 8250.nr_uarts=0 i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce"
+pub const MAX_VCPUS: u64 = 32
+
+pub struct Drive { id: str, path: str, root: bool, read_only: bool, partuuid: Option<str> }
+
+pub struct Config {
+    kernel: str,
+    initrd: Option<str>,
+    boot_args: str,
+    drives: Vec<Drive>,
+    vcpus: u64 = 1,
+    mem_mib: u64 = 128,
+    smt: bool = false,
+}
+
+const UNSUPPORTED: [str; 11] = [
+    "cpu-config", "balloon", "vsock", "logger", "metrics", "mmds-config", "entropy",
+    "memory-hotplug", "network-interfaces", "pmem", "device-passthrough",
+]
+
+fn invalid(what: str) -> fc.sys.Error { fc.sys.Error { what: "invalid configuration: $what" } }
+
+pub fn parse(text: str) -> Config fails { fc.sys.Error } {
+    try { read(std.json.Cursor.new(std.bytes.of_str(text)))? } catch {
+        std.json.Bad { .. } => fail invalid("malformed JSON, or a field that is missing or has the wrong type"),
+        fc.sys.Error { what } => fail fc.sys.Error { what },
+    }
+}
+
+fn read(c: std.json.Cursor) -> Config fails { std.json.Bad, fc.sys.Error } {
+    for name in UNSUPPORTED {
+        if c.opt_field(name)? is .Some(section) {
+            let raw = section.raw()?
+            if raw.len() > 2 { fail invalid("section $name is not supported yet") }
+        }
+    }
+    let boot = c.field("boot-source")?
+    let out = Config {
+        kernel: boot.field("kernel_image_path")?.as_str()?,
+        initrd: boot.opt_str("initrd_path")?,
+        boot_args: boot.opt_str("boot_args")? ?? DEFAULT_CMDLINE,
+        drives: [],
+    }
+    if c.opt_field("machine-config")? is .Some(machine) {
+        out.vcpus = machine.field("vcpu_count")?.as_u64()?
+        out.mem_mib = machine.field("mem_size_mib")?.as_u64()?
+        out.smt = machine.bool_or("smt", false)?
+        if machine.opt_str("huge_pages")? is .Some(pages) {
+            if pages != "None" { fail invalid("huge_pages is not supported yet") }
+        }
+    }
+    if out.vcpus == 0 || out.vcpus > MAX_VCPUS { fail invalid("vcpu_count must be between 1 and 32") }
+    if out.smt && out.vcpus > 1 && out.vcpus % 2 != 0 { fail invalid("vcpu_count must be 1 or even with smt") }
+    if out.mem_mib == 0 || out.mem_mib > 1048576 { fail invalid("mem_size_mib must be between 1 and 1048576") }
+    if c.opt_field("drives")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(d) {
+            let drive = read_drive(d)?
+            // The root drive goes first, so that the guest calls it vda.
+            let root = drive.root
+            out.drives.push(move drive)
+            let at = out.drives.len() - 1
+            if root { while at > 0 { out.drives.swap(at, at - 1); at -= 1 } }
+        }
+    }
+    let roots: u64 = 0
+    for d in out.drives { if d.root { roots += 1 } }
+    if roots > 1 { fail invalid("more than one root device") }
+    if out.drives.len() > 19 { fail invalid("more than 19 drives") }
+    out
+}
+
+fn read_drive(d: std.json.Cursor) -> Drive fails { std.json.Bad, fc.sys.Error } {
+    let id = d.field("drive_id")?.as_str()?
+    for name in ["rate_limiter", "socket"] {
+        if d.opt_field(name)? is .Some(_) { fail invalid("drive $id: $name is not supported yet") }
+    }
+    Drive {
+        path: d.field("path_on_host")?.as_str()?,
+        root: d.field("is_root_device")?.as_bool()?,
+        read_only: d.bool_or("is_read_only", false)?,
+        partuuid: d.opt_str("partuuid")?,
+        id,
+    }
+}
+
+/// The full kernel command line.
+pub fn Config.cmdline(c: Config) -> str {
+    let out = c.boot_args.clone()
+    out.push(" pci=off")
+    for d in c.drives {
+        if d.root {
+            let mode = if d.read_only { "ro" } else { "rw" }
+            match d.partuuid {
+                .Some(p) => out.push(" root=PARTUUID=$p $mode"),
+                .None => out.push(" root=/dev/vda $mode"),
+            }
+        }
+    }
+    for i in 0..c.drives.len() {
+        let page = 786433 + i // 0xc0001000 >> 12
+        out.push(" virtio_mmio.device=4K@0x")
+        out.push(hex(page * 4096))
+        out.push(":${i + 5}")
+    }
+    out
+}
+
+fn hex(v: u64) -> str {
+    let out = ""
+    let started = false
+    for i in 0..16 {
+        let d = ((v >> ((15 - i) * 4)) & 15).to_u8()
+        if d != 0 { started = true }
+        if started || i == 15 { out.push_byte(if d < 10 { '0' + d } else { 'a' + (d - 10) }) }
+    }
+    out
+}

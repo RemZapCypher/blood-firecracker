@@ -1,0 +1,9 @@
+Package {
+    name: "fc"
+    version: "0.1.0"
+    entry: "fc.main"
+    ffi: Ffi {
+        symbols: ["ioctl", "mmap", "open", "close", "pread", "pwrite", "read", "write", "poll", "lseek",
+            "fdatasync", "tcgetattr", "tcsetattr", "_exit"]
+    }
+}

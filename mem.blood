@@ -1,0 +1,35 @@
+/// Guest RAM: one host mapping per physical region.
+namespace fc.mem
+
+@derive(Copy)
+pub struct Region { gpa: u64, host: fc.sys.Raw }
+
+pub struct GuestMemory { regions: Vec<Region> }
+
+/// The guest named memory it does not have.
+@derive(Copy, Show)
+pub struct BadAddress { gpa: u64, len: u64 }
+
+pub fn GuestMemory.allocate(size: u64) -> GuestMemory needs { fc.sys.Sys } fails { fc.sys.Error } {
+    let regions: Vec<Region> = []
+    for r in fc.layout.memory_regions(size) {
+        regions.push(Region { gpa: r.start, host: fc.sys.alloc(r.size)? })
+    }
+    GuestMemory { regions }
+}
+
+/// The host window onto `len` bytes at guest address `gpa`, when one region holds them all.
+pub fn GuestMemory.window(m: GuestMemory, gpa: u64, len: u64) -> fc.sys.Raw fails { BadAddress } {
+    for r in m.regions {
+        if gpa >= r.gpa && r.host.has(gpa - r.gpa, len) { return r.host.sub(gpa - r.gpa, len) }
+    }
+    fail BadAddress { gpa, len }
+}
+
+pub fn GuestMemory.write(m: GuestMemory, gpa: u64, src: [u8]) needs { std.Unsafe } fails { BadAddress } {
+    m.window(gpa, src.len())?.put_bytes(0, src)
+}
+
+pub fn GuestMemory.write64(m: GuestMemory, gpa: u64, v: u64) needs { std.Unsafe } fails { BadAddress } {
+    m.window(gpa, 8)?.put64(0, v)
+}

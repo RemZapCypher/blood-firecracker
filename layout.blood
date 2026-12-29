@@ -1,0 +1,56 @@
+/// The x86_64 guest physical memory map, from `arch/x86_64/layout.rs`.
+namespace fc.layout
+
+pub const PVH_INFO_START: u64 = 0x6000
+pub const MODLIST_START: u64 = 0x6040
+/// The PVH memory map and the Linux zero page share this address: a boot uses one of them.
+pub const MEMMAP_START: u64 = 0x7000
+pub const ZERO_PAGE_START: u64 = 0x7000
+pub const BOOT_STACK_POINTER: u64 = 0x8ff0
+pub const PML4_START: u64 = 0x9000
+pub const PDPTE_START: u64 = 0xa000
+pub const PDE_START: u64 = 0xb000
+pub const CMDLINE_START: u64 = 0x20000
+pub const CMDLINE_MAX_SIZE: u64 = 2048
+/// Tables the VMM builds (MP table, ACPI) go here, in memory the guest is told is reserved.
+pub const SYSTEM_MEM_START: u64 = 0x9fc00
+pub const RSDP_ADDR: u64 = 0xe0000
+pub const SYSTEM_MEM_SIZE: u64 = 0x40400
+pub const HIMEM_START: u64 = 0x100000
+pub const MMIO32_MEM_START: u64 = 0xc0000000
+pub const MMIO32_MEM_SIZE: u64 = 0x40000000
+/// The first virtio device; the page below it belongs to the boot timer.
+pub const MMIO_DEVICES_START: u64 = 0xc0001000
+pub const MMIO_LEN: u64 = 0x1000
+pub const PCI_MMCONFIG_START: u64 = 0xeec00000
+pub const PCI_MMCONFIG_SIZE: u64 = 0x10000000
+pub const IOAPIC_ADDR: u64 = 0xfec00000
+pub const APIC_ADDR: u64 = 0xfee00000
+pub const KVM_TSS_ADDRESS: u64 = 0xfffbd000
+pub const FIRST_ADDR_PAST_32BITS: u64 = 0x100000000
+pub const MMIO64_MEM_START: u64 = 0x4000000000
+pub const PAST_MMIO64: u64 = 0x8000000000
+pub const GSI_KBD: u32 = 1
+pub const GSI_COM1: u32 = 4
+pub const GSI_LEGACY_START: u32 = 5
+pub const GSI_LEGACY_END: u32 = 23
+
+@derive(Copy, Eq, Show)
+pub struct Range { start: u64, size: u64 }
+
+/// Where `size` bytes of guest RAM go: below the 32-bit MMIO gap, then above it, then above the
+/// 64-bit MMIO gap.
+pub fn memory_regions(size: u64) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let left = size
+    let low = std.num.min(left, MMIO32_MEM_START)
+    out.push(Range { start: 0, size: low })
+    left -= low
+    if left > 0 {
+        let mid = std.num.min(left, MMIO64_MEM_START - FIRST_ADDR_PAST_32BITS)
+        out.push(Range { start: FIRST_ADDR_PAST_32BITS, size: mid })
+        left -= mid
+    }
+    if left > 0 { out.push(Range { start: PAST_MMIO64 + 0x8000000000, size: left }) }
+    out
+}

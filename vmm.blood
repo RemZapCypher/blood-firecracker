@@ -1,0 +1,214 @@
+/// Builds the microVM and runs it: one task per vCPU, one for console input.
+namespace fc.vmm
+
+/// Every device the vCPUs reach, behind one lock.
+struct Devices { uart: fc.serial.Uart, keyboard: fc.serial.Keyboard, blocks: Vec<fc.virtio.Block> }
+
+@derive(Copy)
+struct Vcpu { index: u32, fd: i32, run: fc.sys.Raw }
+
+fn setup_vm(kvm: i32) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let version = fc.sys.ioctl(kvm, fc.kvm.GET_API_VERSION, 0, "cannot read the KVM version")?
+    if version != fc.kvm.API_VERSION { fail fc.sys.Error { what: "unsupported KVM API version $version" } }
+    for cap in fc.kvm.REQUIRED_CAPS {
+        if fc.sys.ioctl(kvm, fc.kvm.CHECK_EXTENSION, cap, "cannot query KVM")? == 0 {
+            fail fc.sys.Error { what: "KVM lacks required capability $cap" }
+        }
+    }
+    let vm = fc.sys.ioctl(kvm, fc.kvm.CREATE_VM, 0, "cannot create the VM")?
+    // Hide the PMU where KVM allows it, and deliver exceptions with their payload.
+    if fc.sys.ioctl(vm, fc.kvm.CHECK_EXTENSION, fc.kvm.CAP_PMU_CAPABILITY, "cannot query KVM")? & 1 != 0 {
+        enable_cap(vm, fc.kvm.CAP_PMU_CAPABILITY)?
+    }
+    if fc.sys.ioctl(vm, fc.kvm.CHECK_EXTENSION, fc.kvm.CAP_EXCEPTION_PAYLOAD, "cannot query KVM")? > 0 {
+        enable_cap(vm, fc.kvm.CAP_EXCEPTION_PAYLOAD)?
+    }
+    let _ = fc.sys.ioctl(vm, fc.kvm.SET_TSS_ADDR, fc.layout.KVM_TSS_ADDRESS, "cannot set the TSS address")?
+    let _ = fc.sys.ioctl(vm, fc.kvm.CREATE_IRQCHIP, 0, "cannot create the interrupt controller")?
+    let pit = fc.sys.alloc(4096)?
+    pit.put32(0, 1) // KVM_PIT_SPEAKER_DUMMY
+    let _ = fc.sys.ioctl(vm, fc.kvm.CREATE_PIT2, pit.addr, "cannot create the timer")?
+    vm
+}
+
+/// Enables `cap` with its first argument set to 1.
+fn enable_cap(vm: i32, cap: u64) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let buf = fc.sys.alloc(4096)?
+    buf.put32(0, cap.to_u32())
+    buf.put64(8, 1)
+    let _ = fc.sys.ioctl(vm, fc.kvm.ENABLE_CAP, buf.addr, "cannot enable KVM capability $cap")?
+}
+
+fn attach_memory(vm: i32, m: fc.mem.GuestMemory) needs { fc.kvm.Kvm } fails { fc.sys.Error } {
+    for i in 0..m.regions.len() {
+        let r = m.regions[i]
+        let slot = fc.kvm.MemoryRegion { slot: i.to_u32(), gpa: r.gpa, size: r.host.len, host: r.host.addr }
+        try { let _ = fc.kvm.Kvm.memory_region(vm, fc.kvm.SET_USER_MEMORY_REGION, mut slot)? } catch {
+            std.os.Errno { code } => fail fc.sys.Error { what: "cannot attach guest memory: errno $code" },
+        }
+    }
+}
+
+/// Boots the microVM `c` describes. It ends the process when the guest resets or fails, so it
+/// only returns on a setup failure.
+pub fn run(c: fc.config.Config) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe, std.tasks.Tasks } fails { fc.sys.Error } {
+    let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
+    let vm = setup_vm(kvm)?
+    let m = fc.mem.GuestMemory.allocate(c.mem_mib << 20)?
+    attach_memory(vm, m)?
+
+    let kernel = fc.loader.load(m, c.kernel)?
+    let initrd: Option<fc.layout.Range> = .None
+    if c.initrd is .Some(path) { initrd = .Some(fc.loader.load_initrd(m, path)?) }
+
+    let blocks: Vec<fc.virtio.Block> = []
+    let slots: Vec<fc.tables.MmioSlot> = []
+    for d in c.drives {
+        slots.push(fc.tables.MmioSlot {
+            addr: fc.layout.MMIO_DEVICES_START + blocks.len() * fc.layout.MMIO_LEN,
+            gsi: fc.layout.GSI_LEGACY_START + blocks.len().to_u32(),
+        })
+        blocks.push(fc.virtio.Block.new(fc.virtio.open_disk(d.path, d.read_only, d.id)?))
+    }
+    fc.boot.write(m, kernel, fc.boot.memory_map(fc.layout.memory_regions(c.mem_mib << 20)), c.cmdline(), initrd)?
+    try { fc.tables.write(m, c.vcpus.to_u8(), slots)? } catch {
+        fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small for the firmware tables" },
+    }
+
+    let host_cpuid = fc.cpuid.supported(kvm)?
+    let run_size = fc.sys.ioctl(kvm, fc.kvm.GET_VCPU_MMAP_SIZE, 0, "cannot size kvm_run")?.to_u64()
+    let vcpus: Vec<Vcpu> = []
+    for i in 0..c.vcpus {
+        let fd = fc.sys.ioctl(vm, fc.kvm.CREATE_VCPU, i, "cannot create vCPU $i")?
+        let addr = fc.sys.Sys.mmap(0, run_size, fc.sys.PROT_RW, fc.sys.MAP_SHARED, fd, 0)
+        if addr == std.u64.MAX { fail fc.sys.Error { what: "cannot map kvm_run" } }
+        vcpus.push(Vcpu { index: i.to_u32(), fd, run: fc.sys.Raw { addr, len: run_size } })
+    }
+    for v in vcpus {
+        fc.cpu.configure(v.fd, kernel.entry, fc.cpuid.normalize(host_cpuid, v.index, c.vcpus.to_u32(), c.smt))?
+    }
+
+    let tty = fc.console.raw_mode()?
+    let devices = std.sync.Mutex.new(Devices {
+        uart: fc.serial.Uart.new(), keyboard: fc.serial.Keyboard.new(), blocks,
+    })
+    run_from(0, vcpus, vm, m, devices, tty)
+    let _ = std.sync.Mutex.into_inner(move devices)
+}
+
+/// Runs vCPUs `i` and up, each on its own task, and the console on the caller's.
+fn run_from(i: u64, vcpus: Vec<Vcpu>, vm: i32, m: fc.mem.GuestMemory, devices: std.sync.Mutex<Devices>, tty: fc.console.Saved) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe, std.tasks.Tasks } {
+    if i == vcpus.len() { feed_console(vm, devices); return }
+    scope {
+        let t = fork { run_vcpu(vcpus[i], vm, m, devices, tty) }
+        run_from(i + 1, vcpus, vm, m, devices, tty)
+        t.join_ok()
+    }
+}
+
+/// Restores the terminal and ends the process, whatever the other tasks are doing.
+fn stop(tty: fc.console.Saved, code: i32, why: str) needs { fc.sys.Sys } {
+    tty.restore()
+    if why.len() > 0 { fc.console.log(why) }
+    fc.sys.Sys.exit_now(code)
+}
+
+fn run_vcpu(v: Vcpu, vm: i32, m: fc.mem.GuestMemory, devices: std.sync.Mutex<Devices>, tty: fc.console.Saved) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    while true {
+        try { let _ = fc.sys.Sys.ioctl(v.fd, fc.kvm.RUN, 0)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN { continue }
+                stop(tty, 1, "vCPU ${v.index}: KVM_RUN failed: errno $code")
+            },
+        }
+        let reason = v.run.get32(8)
+        match reason {
+            fc.kvm.EXIT_IO => port_io(v.run, vm, devices, tty),
+            fc.kvm.EXIT_MMIO => mmio(v.run, vm, m, devices),
+            fc.kvm.EXIT_INTR => {},
+            fc.kvm.EXIT_HLT | fc.kvm.EXIT_SHUTDOWN => stop(tty, 0, "vCPU ${v.index}: guest shut down"),
+            fc.kvm.EXIT_SYSTEM_EVENT => stop(tty, 0, "guest system event ${v.run.get32(32)}"),
+            fc.kvm.EXIT_FAIL_ENTRY => stop(tty, 1, "vCPU ${v.index}: entry failed, hardware reason ${v.run.get64(32)}"),
+            fc.kvm.EXIT_INTERNAL_ERROR => stop(tty, 1, "vCPU ${v.index}: KVM internal error ${v.run.get32(32)}"),
+            _ => stop(tty, 1, "vCPU ${v.index}: unexpected exit $reason"),
+        }
+    }
+}
+
+fn port_io(run: fc.sys.Raw, vm: i32, devices: std.sync.Mutex<Devices>, tty: fc.console.Saved) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let is_out = run.get8(32) == 1
+    let size = run.get8(33).to_u64()
+    let port = run.get16(34).to_u64()
+    let at = run.get64(40)
+    for i in 0..run.get32(36).to_u64() {
+        let pos = at + i * size
+        if is_out {
+            // Devices here are byte-wide; wider accesses go nowhere, as in Firecracker.
+            if size == 1 { port_write(port, run.get8(pos), vm, devices, tty) }
+        } else {
+            for j in 0..size { run.put8(pos + j, 0xff) }
+            if size == 1 && port_is_ours(port) { run.put8(pos, port_read(port, vm, devices)) }
+        }
+    }
+}
+
+fn port_is_ours(port: u64) -> bool { (port >= 0x3f8 && port < 0x400) || port == 0x60 || port == 0x64 }
+
+fn port_read(port: u64, vm: i32, devices: std.sync.Mutex<Devices>) -> u8 needs { fc.kvm.Kvm } {
+    if port >= 0x3f8 { return devices.with { mut d => d.uart.read(port - 0x3f8) } }
+    let (value, effect) = devices.with { mut d => d.keyboard.read(port - 0x60) }
+    if effect == .Interrupt { fc.kvm.pulse(vm, fc.layout.GSI_KBD) }
+    value
+}
+
+fn port_write(port: u64, v: u8, vm: i32, devices: std.sync.Mutex<Devices>, tty: fc.console.Saved) needs { fc.sys.Sys, fc.kvm.Kvm } {
+    if port >= 0x3f8 && port < 0x400 {
+        let e = devices.with { mut d => d.uart.write(port - 0x3f8, v) }
+        if e.out is .Some(b) { fc.console.put(b) }
+        if e.irq { fc.kvm.pulse(vm, fc.layout.GSI_COM1) }
+    } else if port == 0x60 || port == 0x64 {
+        let effect = devices.with { mut d => d.keyboard.write(port - 0x60, v) }
+        match effect {
+            .Reset => stop(tty, 0, ""),
+            .Interrupt => fc.kvm.pulse(vm, fc.layout.GSI_KBD),
+            .Nothing => {},
+        }
+    }
+}
+
+fn mmio(run: fc.sys.Raw, vm: i32, m: fc.mem.GuestMemory, devices: std.sync.Mutex<Devices>) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let addr = run.get64(32)
+    let size = std.num.min(run.get32(48).to_u64(), 8)
+    let is_write = run.get8(52) != 0
+    if !is_write { run.put64(40, 0) }
+    if addr < fc.layout.MMIO_DEVICES_START { return }
+    let slot = (addr - fc.layout.MMIO_DEVICES_START) / fc.layout.MMIO_LEN
+    let offset = addr % fc.layout.MMIO_LEN
+    if is_write {
+        if size != 4 { return }
+        let v = run.get32(40)
+        let irq = devices.with { mut d => if slot < d.blocks.len() { d.blocks[slot].write(m, offset, v) } else { false } }
+        if irq { fc.kvm.pulse(vm, fc.layout.GSI_LEGACY_START + slot.to_u32()) }
+    } else {
+        run.put64(40, devices.with { mut d => if slot < d.blocks.len() { d.blocks[slot].read(offset, size) } else { 0 } })
+    }
+}
+
+/// Passes standard input to the serial port until it closes.
+fn feed_console(vm: i32, devices: std.sync.Mutex<Devices>) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let buf = fc.sys.alloc(4096) ?? fc.sys.Raw { addr: 0, len: 0 }
+    if buf.len == 0 { return }
+    while true {
+        let room = devices.with { mut d => d.uart.room() }
+        let ready = fc.sys.PollFd { fd: 0, events: fc.sys.POLLIN }
+        // With a full FIFO, only wait: input stays in the host's buffer.
+        let n = fc.sys.Sys.poll(mut ready, if room > 0 { 1 } else { 0 }, if room > 0 { 1000 } else { 10 }) ?? 0
+        if n <= 0 { continue }
+        let got = fc.sys.Sys.read(0, buf.addr, room) ?? 0
+        if got <= 0 { return }
+        let data: Vec<u8> = []
+        for i in 0..got.to_u64() { data.push(buf.get8(i)) }
+        let irq = devices.with { mut d => d.uart.receive(data) }
+        if irq { fc.kvm.pulse(vm, fc.layout.GSI_COM1) }
+    }
+}

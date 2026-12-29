@@ -1,0 +1,111 @@
+/// Loads an ELF `vmlinux` or a bzImage into guest memory, from `arch/x86_64/mod.rs::load_kernel`
+/// and the `linux-loader` crate.
+namespace fc.loader
+
+const PT_LOAD: u32 = 1
+const PT_NOTE: u32 = 4
+/// `XEN_ELFNOTE_PHYS32_ENTRY`: the note naming the PVH entry point.
+const PVH_NOTE: u32 = 18
+
+pub struct Kernel {
+    entry: fc.cpu.Entry,
+    /// The bzImage setup header, to be copied into the zero page.
+    setup_header: Option<Vec<u8>>,
+}
+
+fn bad(what: str) -> fc.sys.Error { fc.sys.Error { what: "invalid kernel image: $what" } }
+
+/// Reads `len` file bytes at `off` straight into guest memory at `gpa`.
+fn read_to_guest(m: fc.mem.GuestMemory, fd: i32, off: u64, gpa: u64, len: u64) needs { fc.sys.Sys } fails { fc.sys.Error } {
+    let dst = try { m.window(gpa, len)? } catch {
+        fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "$len bytes at $gpa do not fit in guest memory" },
+    }
+    if !fc.sys.read_exact(fd, dst, off) { fail bad("file is truncated") }
+}
+
+pub fn load(m: fc.mem.GuestMemory, path: str) -> Kernel needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
+    let head = fc.sys.alloc(4096)?
+    if !fc.sys.read_exact(fd, head, 0) { fail bad("file is shorter than its header") }
+    let k = if head.get32(0) == 0x464c457f { load_elf(m, fd, head)? } else { load_bzimage(m, fd, head)? }
+    let _ = fc.sys.Sys.close(fd) ?? -1
+    k
+}
+
+fn load_elf(m: fc.mem.GuestMemory, fd: i32, head: fc.sys.Raw) -> Kernel needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if head.get8(4) != 2 || head.get8(5) != 1 { fail bad("not a little-endian 64-bit ELF") }
+    let phoff = head.get64(32)
+    let count = head.get16(56).to_u64()
+    if head.get16(54) != 56 || count == 0 { fail bad("no program headers") }
+    let table = fc.sys.alloc(count * 56)?
+    if !fc.sys.read_exact(fd, table, phoff) { fail bad("program headers are truncated") }
+    let pvh: Option<u64> = .None
+    for i in 0..count {
+        let ph = table.sub(i * 56, 56)
+        let kind = ph.get32(0)
+        let off = ph.get64(8)
+        let len = ph.get64(32)
+        if len == 0 { continue }
+        if kind == PT_LOAD {
+            if ph.get64(24) < fc.layout.HIMEM_START { fail bad("a segment loads below 1 MiB") }
+            read_to_guest(m, fd, off, ph.get64(24), len)?
+        } else if kind == PT_NOTE && len <= 65536 {
+            let notes = fc.sys.alloc(len)?
+            if !fc.sys.read_exact(fd, notes, off) { fail bad("notes are truncated") }
+            if pvh_entry(notes) is .Some(at) { pvh = .Some(at) }
+        }
+    }
+    let entry = match pvh {
+        .Some(addr) => fc.cpu.Entry { addr, protocol: .Pvh },
+        .None => fc.cpu.Entry { addr: head.get64(24), protocol: .Linux64 },
+    }
+    Kernel { entry, setup_header: .None }
+}
+
+/// The PVH entry point, if `notes` carries it.
+pub fn pvh_entry(notes: fc.sys.Raw) -> Option<u64> needs { std.Unsafe } {
+    let at: u64 = 0
+    while notes.has(at, 12) {
+        let name_len = (notes.get32(at).to_u64() + 3) / 4 * 4
+        let desc_len = notes.get32(at + 4).to_u64()
+        let desc = at + 12 + name_len
+        if notes.get32(at + 8) == PVH_NOTE && name_len == 4 && notes.has(at + 12, 4) &&
+            notes.get32(at + 12) == 0x006e6558 && notes.has(desc, desc_len) {
+            if desc_len >= 8 { return .Some(notes.get64(desc)) }
+            if desc_len >= 4 { return .Some(notes.get32(desc).to_u64()) }
+        }
+        at = desc + (desc_len + 3) / 4 * 4
+    }
+    .None
+}
+
+fn load_bzimage(m: fc.mem.GuestMemory, fd: i32, head: fc.sys.Raw) -> Kernel needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if head.get32(0x202) != 0x53726448 { fail bad("neither ELF nor bzImage") }
+    // Protocol 2.12 introduced xloadflags; bit 0 says there is a 64-bit entry point.
+    if head.get16(0x206) < 0x20c || head.get16(0x236) & 1 == 0 { fail bad("bzImage has no 64-bit entry point") }
+    let sectors = head.get8(0x1f1).to_u64()
+    let skip = ((if sectors == 0 { 4 } else { sectors }) + 1) * 512
+    let size = fc.sys.file_size(fd)?
+    if size <= skip { fail bad("bzImage has no payload") }
+    read_to_guest(m, fd, skip, fc.layout.HIMEM_START, size - skip)?
+    // The header runs from 0x1f1 to the byte its jump instruction targets.
+    let end = std.num.min(0x202 + head.get8(0x201).to_u64(), 0x290)
+    let hdr: Vec<u8> = []
+    for i in 0x1f1..end { hdr.push(head.get8(i)) }
+    Kernel {
+        entry: fc.cpu.Entry { addr: fc.layout.HIMEM_START + 0x200, protocol: .Linux64 },
+        setup_header: .Some(hdr),
+    }
+}
+
+/// Loads the initrd at the top of low memory, page-aligned.
+pub fn load_initrd(m: fc.mem.GuestMemory, path: str) -> fc.layout.Range needs { fc.sys.Sys } fails { fc.sys.Error } {
+    let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
+    let size = fc.sys.file_size(fd)?
+    let low = m.regions[0].host.len
+    if size == 0 || size > low { fail fc.sys.Error { what: "initrd $path is empty or larger than guest memory" } }
+    let start = (low - size) / 4096 * 4096
+    read_to_guest(m, fd, 0, start, size)?
+    let _ = fc.sys.Sys.close(fd) ?? -1
+    fc.layout.Range { start, size }
+}

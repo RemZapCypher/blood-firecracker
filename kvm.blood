@@ -1,0 +1,94 @@
+/// The KVM ioctl ABI: request numbers, and the structs that cross it.
+namespace fc.kvm
+
+pub const GET_API_VERSION: u64 = 0xAE00
+pub const CREATE_VM: u64 = 0xAE01
+pub const CHECK_EXTENSION: u64 = 0xAE03
+pub const GET_VCPU_MMAP_SIZE: u64 = 0xAE04
+pub const GET_SUPPORTED_CPUID: u64 = 0xC008AE05
+pub const CREATE_VCPU: u64 = 0xAE41
+pub const SET_USER_MEMORY_REGION: u64 = 0x4020AE46
+pub const SET_TSS_ADDR: u64 = 0xAE47
+pub const CREATE_IRQCHIP: u64 = 0xAE60
+pub const IRQ_LINE: u64 = 0x4008AE61
+pub const CREATE_PIT2: u64 = 0x4040AE77
+pub const RUN: u64 = 0xAE80
+pub const SET_REGS: u64 = 0x4090AE82
+pub const GET_SREGS: u64 = 0x8138AE83
+pub const SET_SREGS: u64 = 0x4138AE84
+pub const SET_MSRS: u64 = 0x4008AE89
+pub const SET_FPU: u64 = 0x41A0AE8D
+pub const GET_LAPIC: u64 = 0x8400AE8E
+pub const SET_LAPIC: u64 = 0x4400AE8F
+pub const SET_CPUID2: u64 = 0x4008AE90
+pub const ENABLE_CAP: u64 = 0x4068AEA3
+
+pub const API_VERSION: i32 = 12
+pub const CAP_EXCEPTION_PAYLOAD: u64 = 164
+pub const CAP_PMU_CAPABILITY: u64 = 212
+
+/// The capabilities Firecracker refuses to start without (`Kvm::DEFAULT_CAPABILITIES`): IRQCHIP,
+/// USER_MEMORY, SET_TSS_ADDR, EXT_CPUID, MP_STATE, IRQFD, PIT2, PIT_STATE2, IOEVENTFD,
+/// ADJUST_CLOCK, VCPU_EVENTS, DEBUGREGS, XSAVE, XCRS.
+pub const REQUIRED_CAPS: [u64; 14] = [0, 3, 4, 7, 14, 32, 33, 35, 36, 39, 41, 50, 55, 56]
+
+pub const EXIT_IO: u32 = 2
+pub const EXIT_HLT: u32 = 5
+pub const EXIT_MMIO: u32 = 6
+pub const EXIT_SHUTDOWN: u32 = 8
+pub const EXIT_FAIL_ENTRY: u32 = 9
+pub const EXIT_INTR: u32 = 10
+pub const EXIT_INTERNAL_ERROR: u32 = 17
+pub const EXIT_SYSTEM_EVENT: u32 = 24
+
+/// `struct kvm_regs`, 144 bytes.
+@repr(C) @derive(Copy)
+pub struct Regs {
+    rax: u64 = 0, rbx: u64 = 0, rcx: u64 = 0, rdx: u64 = 0,
+    rsi: u64 = 0, rdi: u64 = 0, rsp: u64 = 0, rbp: u64 = 0,
+    r8: u64 = 0, r9: u64 = 0, r10: u64 = 0, r11: u64 = 0,
+    r12: u64 = 0, r13: u64 = 0, r14: u64 = 0, r15: u64 = 0,
+    rip: u64 = 0, rflags: u64 = 2,
+}
+
+/// `struct kvm_segment`, 24 bytes.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Segment {
+    base: u64 = 0, limit: u32 = 0, selector: u16 = 0, ty: u8 = 0, present: u8 = 0,
+    dpl: u8 = 0, db: u8 = 0, s: u8 = 0, l: u8 = 0, g: u8 = 0, avl: u8 = 0, unusable: u8 = 0, pad: u8 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct Dtable { base: u64 = 0, limit: u16 = 0, p0: u16 = 0, p1: u16 = 0, p2: u16 = 0 }
+
+/// `struct kvm_sregs`, 312 bytes.
+@repr(C) @derive(Copy)
+pub struct Sregs {
+    cs: Segment = Segment {}, ds: Segment = Segment {}, es: Segment = Segment {}, fs: Segment = Segment {},
+    gs: Segment = Segment {}, ss: Segment = Segment {}, tr: Segment = Segment {}, ldt: Segment = Segment {},
+    gdt: Dtable = Dtable {}, idt: Dtable = Dtable {},
+    cr0: u64 = 0, cr2: u64 = 0, cr3: u64 = 0, cr4: u64 = 0, cr8: u64 = 0, efer: u64 = 0, apic_base: u64 = 0,
+    interrupt_bitmap: [u64; 4] = [0; 4],
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryRegion { slot: u32, flags: u32 = 0, gpa: u64, size: u64, host: u64 }
+
+@repr(C) @derive(Copy)
+pub struct IrqLevel { irq: u32, level: u32 }
+
+/// The ioctls that take a typed struct; the rest go through `fc.sys.ioctl`.
+pub shareable extern service Kvm {
+    fn set_regs(fd: i32, req: u64, ...mut v: Regs) -> i32 fails { std.os.Errno } = "ioctl"
+    fn sregs(fd: i32, req: u64, ...mut v: Sregs) -> i32 fails { std.os.Errno } = "ioctl"
+    fn memory_region(fd: i32, req: u64, ...mut v: MemoryRegion) -> i32 fails { std.os.Errno } = "ioctl"
+    fn irq_line(fd: i32, req: u64, ...mut v: IrqLevel) -> i32 fails { std.os.Errno } = "ioctl"
+}
+
+/// Raises and drops `gsi`: the edge an irqfd write delivers.
+pub fn pulse(vm: i32, gsi: u32) needs { Kvm } {
+    for level in 0..2 {
+        let line = IrqLevel { irq: gsi, level: 1 - level.to_u32() }
+        let _ = Kvm.irq_line(vm, IRQ_LINE, mut line) ?? -1
+    }
+}

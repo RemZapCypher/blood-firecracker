@@ -1,0 +1,138 @@
+/// vCPU state at boot: descriptor tables, registers, MSRs and LAPIC lines, from
+/// `arch/x86_64/{gdt,regs,msr,interrupts}.rs`.
+namespace fc.cpu
+
+/// How the guest kernel is entered.
+@derive(Copy, Eq, Show)
+pub enum Protocol { Pvh, Linux64 }
+
+@derive(Copy)
+pub struct Entry { addr: u64, protocol: Protocol }
+
+const BOOT_GDT: u64 = 0x500
+const BOOT_IDT: u64 = 0x520
+
+pub fn gdt_entry(flags: u64, base: u64, limit: u64) -> u64 {
+    ((base & 0xff000000) << 32) | ((flags & 0xf0ff) << 40) | ((limit & 0x000f0000) << 32) |
+        ((base & 0x00ffffff) << 16) | (limit & 0xffff)
+}
+
+pub fn segment_from_gdt(entry: u64, index: u16) -> fc.kvm.Segment {
+    let g = (entry >> 55) & 1
+    let limit = ((entry & 0x000f000000000000) >> 32) | (entry & 0xffff)
+    let present = ((entry >> 47) & 1).to_u8()
+    fc.kvm.Segment {
+        base: ((entry & 0xff00000000000000) >> 32) | ((entry & 0x000000ffffff0000) >> 16),
+        limit: (if g == 1 { (limit << 12) | 0xfff } else { limit }).to_u32(),
+        selector: index * 8,
+        ty: ((entry >> 40) & 0xf).to_u8(),
+        present,
+        dpl: ((entry >> 45) & 3).to_u8(),
+        db: ((entry >> 54) & 1).to_u8(),
+        s: ((entry >> 44) & 1).to_u8(),
+        l: ((entry >> 53) & 1).to_u8(),
+        g: g.to_u8(),
+        avl: ((entry >> 52) & 1).to_u8(),
+        unusable: 1 - present,
+    }
+}
+
+fn gdt_for(p: Protocol) -> [u64; 4] {
+    match p {
+        .Pvh => [0, gdt_entry(0xc09b, 0, 0xffffffff), gdt_entry(0xc093, 0, 0xffffffff), gdt_entry(0x008b, 0, 0x67)],
+        .Linux64 => [0, gdt_entry(0xa09b, 0, 0xfffff), gdt_entry(0xc093, 0, 0xfffff), gdt_entry(0x808b, 0, 0xfffff)],
+    }
+}
+
+/// Writes the boot GDT and IDT, and for the 64-bit protocol an identity map of the first GiB.
+pub fn write_tables(m: fc.mem.GuestMemory, p: Protocol) needs { std.Unsafe } fails { fc.mem.BadAddress } {
+    let gdt = gdt_for(p)
+    for i in 0..4 { m.write64(BOOT_GDT + i * 8, gdt[i])? }
+    m.write64(BOOT_IDT, 0)?
+    if p == .Linux64 {
+        m.write64(fc.layout.PML4_START, fc.layout.PDPTE_START | 3)?
+        m.write64(fc.layout.PDPTE_START, fc.layout.PDE_START | 3)?
+        for i in 0..512 { m.write64(fc.layout.PDE_START + i * 8, (i << 21) + 0x83)? }
+    }
+}
+
+/// The special registers for `p`, over what KVM reset them to.
+pub fn boot_sregs(old: fc.kvm.Sregs, p: Protocol) -> fc.kvm.Sregs {
+    let gdt = gdt_for(p)
+    let data = segment_from_gdt(gdt[2], 2)
+    let s = fc.kvm.Sregs {
+        cs: segment_from_gdt(gdt[1], 1), ds: data, es: data, fs: data, gs: data, ss: data,
+        tr: segment_from_gdt(gdt[3], 3),
+        gdt: fc.kvm.Dtable { base: BOOT_GDT, limit: 31 },
+        idt: fc.kvm.Dtable { base: BOOT_IDT, limit: 7 },
+        ..old
+    }
+    match p {
+        .Pvh => { s.cr0 = 0x11; s.cr4 = 0 },
+        .Linux64 => {
+            s.cr0 |= 0x80000001
+            s.cr4 |= 0x20
+            s.cr3 = fc.layout.PML4_START
+            s.efer |= 0x500
+        },
+    }
+    s
+}
+
+pub fn boot_regs(e: Entry) -> fc.kvm.Regs {
+    match e.protocol {
+        .Pvh => fc.kvm.Regs { rip: e.addr, rbx: fc.layout.PVH_INFO_START },
+        .Linux64 => fc.kvm.Regs {
+            rip: e.addr, rsp: fc.layout.BOOT_STACK_POINTER, rbp: fc.layout.BOOT_STACK_POINTER,
+            rsi: fc.layout.ZERO_PAGE_START,
+        },
+    }
+}
+
+/// SYSENTER_{CS,ESP,EIP}, STAR, CSTAR, KERNEL_GS_BASE, SYSCALL_MASK, LSTAR and TSC start at zero;
+/// MISC_ENABLE turns on fast strings; MTRRdefType makes memory write-back by default.
+const BOOT_MSRS: [(u32, u64); 11] = [
+    (0x174, 0), (0x175, 0), (0x176, 0), (0xc0000081, 0), (0xc0000083, 0), (0xc0000102, 0),
+    (0xc0000084, 0), (0xc0000082, 0), (0x10, 0), (0x1a0, 1), (0x2ff, 0x806),
+]
+
+/// Brings vCPU `fd` to the state the kernel expects at its entry point.
+pub fn configure(fd: i32, e: Entry, cpuid: Vec<fc.cpuid.Leaf>) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    let buf = fc.sys.alloc(16384)?
+    fc.cpuid.store(buf, cpuid)
+    let _ = fc.sys.ioctl(fd, fc.kvm.SET_CPUID2, buf.addr, "cannot set CPUID")?
+
+    let msrs = fc.sys.alloc(4096)?
+    msrs.put32(0, 11)
+    for i in 0..11 {
+        msrs.put32(8 + i * 16, BOOT_MSRS[i].0)
+        msrs.put64(16 + i * 16, BOOT_MSRS[i].1)
+    }
+    if fc.sys.ioctl(fd, fc.kvm.SET_MSRS, msrs.addr, "cannot set MSRs")? != 11 {
+        fail fc.sys.Error { what: "KVM refused a boot MSR" }
+    }
+
+    // struct kvm_fpu: fcw at 128 and mxcsr at 408.
+    let fpu = fc.sys.alloc(4096)?
+    fpu.put16(128, 0x37f)
+    fpu.put32(408, 0x1f80)
+    let _ = fc.sys.ioctl(fd, fc.kvm.SET_FPU, fpu.addr, "cannot set FPU state")?
+
+    try {
+        let regs = boot_regs(e)
+        let _ = fc.kvm.Kvm.set_regs(fd, fc.kvm.SET_REGS, mut regs)?
+        let sregs = fc.kvm.Sregs {}
+        let _ = fc.kvm.Kvm.sregs(fd, fc.kvm.GET_SREGS, mut sregs)?
+        let next = boot_sregs(sregs, e.protocol)
+        let _ = fc.kvm.Kvm.sregs(fd, fc.kvm.SET_SREGS, mut next)?
+    } catch {
+        std.os.Errno { code } => fail fc.sys.Error { what: "cannot set vCPU registers: errno $code" },
+    }
+
+    // LINT0 delivers ExtINT and LINT1 NMI, as firmware would leave them.
+    let lapic = fc.sys.alloc(4096)?
+    let _ = fc.sys.ioctl(fd, fc.kvm.GET_LAPIC, lapic.addr, "cannot read the LAPIC")?
+    lapic.put32(0x350, (lapic.get32(0x350) & 0xfffff8ff) | 0x700)
+    lapic.put32(0x360, (lapic.get32(0x360) & 0xfffff8ff) | 0x400)
+    let _ = fc.sys.ioctl(fd, fc.kvm.SET_LAPIC, lapic.addr, "cannot set the LAPIC")?
+}

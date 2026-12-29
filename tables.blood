@@ -1,0 +1,278 @@
+/// Firmware tables: the MP table (`arch/x86_64/mptable.rs`) and ACPI (`acpi-tables`, `vmm/src/acpi`),
+/// built as bytes and then placed in reserved system memory.
+namespace fc.tables
+
+/// A virtio-mmio device the guest must be told about.
+@derive(Copy)
+pub struct MmioSlot { addr: u64, gsi: u32 }
+
+/// The byte that makes `data` sum to zero.
+pub fn checksum(data: [u8]) -> u8 {
+    let sum: u8 = 0
+    for b in data { sum = sum.wrapping_add(b) }
+    sum.wrapping_neg()
+}
+
+fn pad_to(mut out: Vec<u8>, len: u64) { while out.len() < len { out.push(0) } }
+
+// --- MP table ---
+
+pub fn mp_table(base: u64, cpus: u8) -> Vec<u8> {
+    let ioapic_id = cpus + 1
+    let entries: Vec<u8> = []
+    for id in 0..cpus.to_u64() {
+        let flags: u8 = if id == 0 { 3 } else { 1 }
+        entries.push_bytes([0, id.to_u8(), 0x14, flags])
+        entries.push_u32_le(0x600)
+        entries.push_u32_le(0x201)
+        entries.push_u64_le(0)
+    }
+    entries.push_bytes([1, 0])
+    entries.push_bytes(b"ISA   ")
+    entries.push_bytes([2, ioapic_id, 0x14, 1])
+    entries.push_u32_le(fc.layout.IOAPIC_ADDR.to_u32())
+    let lines = fc.layout.GSI_LEGACY_END.to_u64() + 1
+    for i in 0..lines { entries.push_bytes([3, 0, 0, 0, 0, i.to_u8(), ioapic_id, i.to_u8()]) }
+    entries.push_bytes([4, 3, 0, 0, 0, 0, 0, 0])
+    entries.push_bytes([4, 1, 0, 0, 0, 0, 0xff, 1])
+
+    // struct mpf_intel, then struct mpc_table.
+    let out: Vec<u8> = []
+    out.push_bytes(b"_MP_")
+    out.push_u32_le((base + 16).to_u32())
+    out.push_bytes([1, 4, 0, 0, 0, 0, 0, 0])
+    let sum = checksum(out)
+    out[10] = sum
+
+    let table: Vec<u8> = []
+    table.push_bytes(b"PCMP")
+    table.push_u16_le((44 + entries.len()).to_u16())
+    table.push_bytes([4, 0])
+    table.push_bytes(b"FC      000000000000")
+    table.push_u32_le(0)
+    table.push_u16_le(0)
+    table.push_u16_le((cpus.to_u64() + 2 + lines + 2).to_u16())
+    table.push_u32_le(fc.layout.APIC_ADDR.to_u32())
+    table.push_u32_le(0)
+    table.push_bytes(entries)
+    let table_sum = checksum(table)
+    table[7] = table_sum
+    out.push_bytes(table)
+    out
+}
+
+// --- AML ---
+
+/// Prefixes `body` with an AML PkgLength, which counts its own bytes.
+pub fn with_pkg_length(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = body.len()
+    if n + 1 < 64 {
+        out.push((n + 1).to_u8())
+    } else {
+        let extra: u64 = if n + 2 < 4096 { 1 } else { 2 }
+        let total = n + 1 + extra
+        out.push(((extra << 6) | (total & 15)).to_u8())
+        for i in 0..extra { out.push((total >> (4 + i * 8)).to_u8()) }
+    }
+    out.push_bytes(body)
+    out
+}
+
+/// `Name (id, value)`, with `value` already encoded.
+fn aml_name(mut out: Vec<u8>, id: str, value: [u8]) {
+    out.push(0x08)
+    out.push_bytes(std.bytes.of_str(id))
+    out.push_bytes(value)
+}
+
+fn aml_u32(v: u32) -> Vec<u8> {
+    let out: Vec<u8> = [0x0c]
+    out.push_u32_le(v)
+    out
+}
+
+fn aml_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x0d]
+    out.push_bytes(std.bytes.of_str(s))
+    out.push(0)
+    out
+}
+
+fn eisa_letter(s: str, i: u64) -> u32 { (s.byte(i) - 0x40).to_u32() }
+
+fn hex_digit(s: str, i: u64) -> u32 {
+    let c = s.byte(i)
+    (if c >= 'A' { c - 'A' + 10 } else { c - '0' }).to_u32()
+}
+
+/// `EisaId`: three packed letters and a hex product number, big-endian.
+pub fn eisa_id(s: str) -> Vec<u8> {
+    let v = (eisa_letter(s, 0) << 26) | (eisa_letter(s, 1) << 21) | (eisa_letter(s, 2) << 16) |
+        (hex_digit(s, 3) << 12) | (hex_digit(s, 4) << 8) | (hex_digit(s, 5) << 4) | hex_digit(s, 6)
+    aml_u32(v.swap_bytes())
+}
+
+/// `ResourceTemplate`: a Buffer of `resources` and an end tag.
+fn aml_resources(resources: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = [0x0b]
+    body.push_u16_le((resources.len() + 2).to_u16())
+    body.push_bytes(resources)
+    body.push_bytes([0x79, 0])
+    let out: Vec<u8> = [0x11]
+    out.push_bytes(with_pkg_length(body))
+    out
+}
+
+/// An edge-triggered, active-high interrupt the device consumes.
+fn res_interrupt(mut out: Vec<u8>, gsi: u32) {
+    out.push_bytes([0x89, 6, 0, 3, 1])
+    out.push_u32_le(gsi)
+}
+
+fn res_io(mut out: Vec<u8>, port: u16, len: u8) {
+    out.push_bytes([0x47, 1])
+    out.push_u16_le(port)
+    out.push_u16_le(port)
+    out.push_bytes([1, len])
+}
+
+/// `Device (\_SB_.name)` around `body`.
+fn aml_device(mut out: Vec<u8>, name: str, body: [u8]) {
+    let inner: Vec<u8> = [0x2e]
+    inner.push_bytes(b"_SB_")
+    inner.push_bytes(std.bytes.of_str(name))
+    inner.push_bytes(body)
+    out.push_bytes([0x5b, 0x82])
+    out.push_bytes(with_pkg_length(inner))
+}
+
+/// The DSDT body: the serial port, the keyboard controller and each virtio-mmio device.
+pub fn dsdt_body(slots: Vec<MmioSlot>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in slots {
+        let id = s.gsi - fc.layout.GSI_LEGACY_START
+        let res: Vec<u8> = [0x86, 9, 0, 1]
+        res.push_u32_le(s.addr.to_u32())
+        res.push_u32_le(fc.layout.MMIO_LEN.to_u32())
+        res_interrupt(mut res, s.gsi)
+        let body: Vec<u8> = []
+        aml_name(mut body, "_HID", aml_str("LNRO0005"))
+        aml_name(mut body, "_UID", aml_u32(id))
+        aml_name(mut body, "_CCA", [1])
+        aml_name(mut body, "_CRS", aml_resources(res))
+        aml_device(mut out, "V0${id / 10}${id % 10}", body)
+    }
+    let com: Vec<u8> = []
+    let com_res: Vec<u8> = []
+    res_interrupt(mut com_res, fc.layout.GSI_COM1)
+    res_io(mut com_res, 0x3f8, 8)
+    aml_name(mut com, "_HID", eisa_id("PNP0501"))
+    aml_name(mut com, "_UID", [0x0a, 0])
+    aml_name(mut com, "_DDN", aml_str("COM1"))
+    aml_name(mut com, "_CRS", aml_resources(com_res))
+    aml_device(mut out, "COM1", com)
+
+    let ps2: Vec<u8> = []
+    let ps2_res: Vec<u8> = []
+    res_io(mut ps2_res, 0x60, 1)
+    res_io(mut ps2_res, 0x64, 1)
+    res_interrupt(mut ps2_res, fc.layout.GSI_KBD)
+    aml_name(mut ps2, "_HID", eisa_id("PNP0303"))
+    // Method (_STA) { Return (0x0F) }
+    ps2.push_bytes([0x14, 9])
+    ps2.push_bytes(b"_STA")
+    ps2.push_bytes([0, 0xa4, 0x0a, 0x0f])
+    aml_name(mut ps2, "_CRS", aml_resources(ps2_res))
+    aml_device(mut out, "PS2_", ps2)
+    out
+}
+
+// --- ACPI ---
+
+/// Wraps `body` in a system description table header.
+pub fn sdt(signature: [u8], revision: u8, table_id: [u8], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(signature)
+    out.push_u32_le((36 + body.len()).to_u32())
+    out.push_bytes([revision, 0])
+    out.push_bytes(b"FIRECK")
+    out.push_bytes(table_id)
+    out.push_u32_le(0)
+    out.push_bytes(b"FCAT")
+    out.push_u32_le(0x20240119)
+    out.push_bytes(body)
+    let sum = checksum(out)
+    out[9] = sum
+    out
+}
+
+fn fadt_body(dsdt: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    pad_to(mut b, 109 - 36)
+    b.push_u16_le(4) // no VGA
+    b.push(0)
+    b.push_u32_le((1 << 20) | (1 << 4) | (1 << 5)) // hardware-reduced, no fixed power or sleep button
+    pad_to(mut b, 131 - 36)
+    b.push(5)
+    b.push_u64_le(0)
+    b.push_u64_le(dsdt)
+    pad_to(mut b, 268 - 36)
+    b.push_bytes(b"FIRECKVM")
+    b
+}
+
+fn madt_body(cpus: u8) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(fc.layout.APIC_ADDR.to_u32())
+    b.push_u32_le(0)
+    b.push_bytes([1, 12, 0, 0])
+    b.push_u32_le(fc.layout.IOAPIC_ADDR.to_u32())
+    b.push_u32_le(0)
+    for i in 0..cpus.to_u64() {
+        b.push_bytes([0, 8, i.to_u8(), i.to_u8()])
+        b.push_u32_le(1)
+    }
+    b
+}
+
+pub fn rsdp(xsdt: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"RSD PTR ")
+    b.push(0)
+    b.push_bytes(b"FIRECK")
+    b.push(2)
+    b.push_u32_le(0)
+    let first = checksum(b)
+    b[8] = first
+    b.push_u32_le(36)
+    b.push_u64_le(xsdt)
+    b.push_u32_le(0)
+    let all = checksum(b)
+    b[32] = all
+    b
+}
+
+/// Writes every table, packed upward from the start of system memory.
+pub fn write(m: fc.mem.GuestMemory, cpus: u8, slots: Vec<MmioSlot>) needs { std.Unsafe } fails { fc.mem.BadAddress } {
+    let at = fc.layout.SYSTEM_MEM_START
+    at = place(m, at, mp_table(at, cpus))?
+    let dsdt = at
+    at = place(m, at, sdt(b"DSDT", 2, b"FCVMDSDT", dsdt_body(slots)))?
+    let fadt = at
+    at = place(m, at, sdt(b"FACP", 6, b"FCVMFADT", fadt_body(dsdt)))?
+    let madt = at
+    at = place(m, at, sdt(b"APIC", 6, b"FCVMMADT", madt_body(cpus)))?
+    let xsdt = at
+    let list: Vec<u8> = []
+    list.push_u64_le(fadt)
+    list.push_u64_le(madt)
+    let _ = place(m, at, sdt(b"XSDT", 1, b"FCMVXSDT", list))?
+    m.write(fc.layout.RSDP_ADDR, rsdp(xsdt))?
+}
+
+/// Writes `table` at `at`; answers the next 16-byte boundary.
+fn place(m: fc.mem.GuestMemory, at: u64, table: Vec<u8>) -> u64 needs { std.Unsafe } fails { fc.mem.BadAddress } {
+    m.write(at, table)?
+    (at + table.len() + 15) / 16 * 16
+}

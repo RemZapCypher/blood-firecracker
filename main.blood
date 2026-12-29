@@ -1,0 +1,27 @@
+/// A microVM monitor: Firecracker's boot path, rewritten in Blood.
+namespace fc
+
+const USAGE: str = "usage: firecracker --no-api --config-file FILE\n"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let path = ""
+    let no_api = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--no-api" { no_api = true }
+        else if args[i] == "--config-file" && i + 1 < args.len() { i += 1; path = args[i].clone() }
+        else { std.sys.Stdio.eprintln("firecracker: unknown argument ${args[i]}\n$USAGE"); return 2 }
+        i += 1
+    }
+    if path == "" || !no_api { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try {
+        let c = fc.config.parse(std.sys.Fs.read_text(path)?)?
+        provide { std.Unsafe } { provide { fc.sys.Sys, fc.kvm.Kvm, std.tasks.PoolTasks } { fc.vmm.run(c)? } }
+        0
+    } catch {
+        fc.sys.Error { what } => { std.sys.Stdio.eprintln("firecracker: $what"); 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("firecracker: cannot read $path"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("firecracker: $path is not UTF-8"); 1 },
+    }
+}

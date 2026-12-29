@@ -1,0 +1,87 @@
+/// What the kernel finds in memory at entry: its command line, and a memory map in either PVH or
+/// zero-page form, from `arch/x86_64/mod.rs`.
+namespace fc.boot
+
+const RAM: u32 = 1
+const RESERVED: u32 = 2
+
+@derive(Copy, Eq, Show)
+pub struct MapEntry { start: u64, size: u64, kind: u32 }
+
+/// The memory map for RAM laid out as `ram`.
+pub fn memory_map(ram: Vec<fc.layout.Range>) -> Vec<MapEntry> {
+    let out: Vec<MapEntry> = [
+        MapEntry { start: 0, size: fc.layout.SYSTEM_MEM_START, kind: RAM },
+        MapEntry { start: fc.layout.SYSTEM_MEM_START, size: fc.layout.SYSTEM_MEM_SIZE, kind: RESERVED },
+        MapEntry { start: fc.layout.PCI_MMCONFIG_START, size: fc.layout.PCI_MMCONFIG_SIZE, kind: RESERVED },
+    ]
+    for r in ram {
+        let start = std.num.max(r.start, fc.layout.HIMEM_START)
+        out.push(MapEntry { start, size: r.start + r.size - start, kind: RAM })
+    }
+    out
+}
+
+pub fn write(m: fc.mem.GuestMemory, k: fc.loader.Kernel, map: Vec<MapEntry>, cmdline: str, initrd: Option<fc.layout.Range>) needs { std.Unsafe } fails { fc.sys.Error } {
+    if cmdline.len() >= fc.layout.CMDLINE_MAX_SIZE { fail fc.sys.Error { what: "kernel command line is too long" } }
+    try {
+        m.write(fc.layout.CMDLINE_START, std.bytes.of_str(cmdline))?
+        m.write(fc.layout.CMDLINE_START + cmdline.len(), [0])?
+        match k.entry.protocol {
+            .Pvh => write_pvh(m, map, initrd)?,
+            .Linux64 => write_zero_page(m, k, map, cmdline.len() + 1, initrd)?,
+        }
+        fc.cpu.write_tables(m, k.entry.protocol)?
+    } catch {
+        fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small to boot" },
+    }
+}
+
+fn write_pvh(m: fc.mem.GuestMemory, map: Vec<MapEntry>, initrd: Option<fc.layout.Range>) needs { std.Unsafe } fails { fc.mem.BadAddress } {
+    // struct hvm_start_info
+    let info = m.window(fc.layout.PVH_INFO_START, 56)?
+    info.put32(0, 0x336ec578)
+    info.put32(4, 1)
+    info.put64(24, fc.layout.CMDLINE_START)
+    info.put64(40, fc.layout.MEMMAP_START)
+    info.put32(48, map.len().to_u32())
+    if initrd is .Some(r) {
+        let module = m.window(fc.layout.MODLIST_START, 32)?
+        module.put64(0, r.start)
+        module.put64(8, r.size)
+        info.put32(12, 1)
+        info.put64(16, fc.layout.MODLIST_START)
+    }
+    for i in 0..map.len() {
+        let e = m.window(fc.layout.MEMMAP_START + i * 24, 24)?
+        e.put64(0, map[i].start)
+        e.put64(8, map[i].size)
+        e.put32(16, map[i].kind)
+    }
+}
+
+fn write_zero_page(m: fc.mem.GuestMemory, k: fc.loader.Kernel, map: Vec<MapEntry>, cmdline_size: u64, initrd: Option<fc.layout.Range>) needs { std.Unsafe } fails { fc.mem.BadAddress } {
+    // struct boot_params, with the setup header at 0x1f1 and the e820 table at 0x2d0.
+    let p = m.window(fc.layout.ZERO_PAGE_START, 4096)?
+    match k.setup_header {
+        .Some(hdr) => p.put_bytes(0x1f1, hdr),
+        .None => p.put32(0x230, 0x1000000), // kernel_alignment
+    }
+    p.put64(0x70, fc.layout.RSDP_ADDR)
+    p.put16(0x1fe, 0xaa55)
+    p.put32(0x202, 0x53726448)
+    p.put8(0x210, 0xff)
+    p.put32(0x228, fc.layout.CMDLINE_START.to_u32())
+    p.put32(0x238, cmdline_size.to_u32())
+    if initrd is .Some(r) {
+        p.put32(0x218, r.start.to_u32())
+        p.put32(0x21c, r.size.to_u32())
+    }
+    p.put8(0x1e8, map.len().to_u8())
+    for i in 0..map.len() {
+        let at = 0x2d0 + i * 20
+        p.put64(at, map[i].start)
+        p.put64(at + 8, map[i].size)
+        p.put32(at + 16, map[i].kind)
+    }
+}

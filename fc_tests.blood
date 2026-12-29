@@ -1,0 +1,104 @@
+namespace fc
+
+test "memory below the gap is one region" {
+    let r = fc.layout.memory_regions(512 << 20)
+    assert r.len() == 1
+    assert r[0] == fc.layout.Range { start: 0, size: 512 << 20 }
+}
+
+test "memory past 3 GiB continues above 4 GiB" {
+    let r = fc.layout.memory_regions(4 << 30)
+    assert r.len() == 2
+    assert r[0].size == 3 << 30
+    assert r[1] == fc.layout.Range { start: 4 << 30, size: 1 << 30 }
+}
+
+test "gdt entries match the ones Firecracker tests" {
+    assert fc.cpu.gdt_entry(0xa09b, 0, 0xfffff) == 0x00af9b000000ffff
+    assert fc.cpu.gdt_entry(0xc093, 0, 0xfffff) == 0x00cf93000000ffff
+    assert fc.cpu.gdt_entry(0x808b, 0, 0xfffff) == 0x008f8b000000ffff
+    let code = fc.cpu.segment_from_gdt(fc.cpu.gdt_entry(0xa09b, 0, 0xfffff), 1)
+    assert code.limit == 0xffffffff
+    assert code.l == 1
+    assert code.selector == 8
+    assert code.unusable == 0
+}
+
+test "tables sum to zero" {
+    let sum = fc.tables.checksum(fc.tables.sdt(b"DSDT", 2, b"FCVMDSDT", [1, 2, 3]))
+    assert sum == 0
+    assert fc.tables.checksum(fc.tables.rsdp(0x9fd00)) == 0
+    let mp = fc.tables.mp_table(0x9fc00, 2)
+    assert fc.tables.checksum(mp[0..16]) == 0
+    assert fc.tables.checksum(mp[16..mp.len()]) == 0
+}
+
+test "aml encodes ids and lengths" {
+    assert fc.tables.eisa_id("PNP0501") == [0x0c, 0x41, 0xd0, 0x05, 0x01]
+    assert fc.tables.with_pkg_length([9])[0] == 2
+    let long: Vec<u8> = Vec.filled(100, 7)
+    let got = fc.tables.with_pkg_length(long)
+    assert got.len() == 102
+    assert got[0] == 0x46
+    assert got[1] == 6
+}
+
+test "the uart loops back, echoes and interrupts" {
+    let u = fc.serial.Uart.new()
+    assert u.write(0, 'a') == fc.serial.Effect { out: .Some('a') }
+    assert u.write(1, 2).irq
+    assert u.read(2) == 0xc2
+    assert u.read(2) == 0xc1
+    let _ = u.write(1, 1)
+    assert u.receive(b"hi")
+    assert u.read(5) == 0x61
+    assert u.read(2) == 0xc4
+    assert u.read(0) == 'h'
+    assert u.read(0) == 'i'
+    assert u.read(5) == 0x60
+    let _ = u.write(4, 0x10)
+    let _ = u.write(0, 'z')
+    assert u.read(0) == 'z'
+}
+
+test "the keyboard controller resets and reports its control byte" {
+    let k = fc.serial.Keyboard.new()
+    assert k.write(4, 0xfe) == .Reset
+    assert k.write(4, 0x20) == .Nothing
+    assert k.read(0).0 == 5
+    let _ = k.write(4, 0x60)
+    let _ = k.write(0, 0x74)
+    let _ = k.write(4, 0x20)
+    assert k.read(0).0 == 0x74
+}
+
+test "cpuid describes the vcpu topology" {
+    let leaf = fc.cpuid.Leaf { function: 0, index: 0, flags: 0, eax: 0x20, ebx: 0x756e6547, ecx: 0, edx: 0 }
+    let host: Vec<fc.cpuid.Leaf> = [leaf, fc.cpuid.Leaf { function: 1, ebx: 0, ecx: 0x20, ..leaf }, fc.cpuid.Leaf { function: 0xb, ..leaf }]
+    let got = fc.cpuid.normalize(host, 3, 4, true)
+    assert got[1].ebx == 0x03040800
+    assert got[1].ecx == 0x81000000
+    assert got[1].edx == 1 << 28
+    assert got[2].function == 0xb
+    assert got[2].ebx == 2
+    assert got[3].ebx == 4
+    assert got[3].edx == 3
+}
+
+const JSON: str = r#"{"boot-source":{"kernel_image_path":"k","boot_args":"a=b","initrd_path":null},"vsock":null,"network-interfaces":[],
+"drives":[{"drive_id":"data","path_on_host":"d","is_root_device":false},{"drive_id":"r","path_on_host":"p","is_root_device":true,"is_read_only":true}],
+"machine-config":{"vcpu_count":2,"mem_size_mib":256}}"#
+
+test "configuration puts the root drive first" {
+    let c = fc.config.parse(JSON)?
+    assert c.vcpus == 2
+    assert c.drives[0].id == "r"
+    assert c.drives[1].id == "data"
+    assert c.cmdline() == "a=b pci=off root=/dev/vda ro virtio_mmio.device=4K@0xc0001000:5 virtio_mmio.device=4K@0xc0002000:6"
+}
+
+test "configuration refuses what it cannot honour" {
+    let r = try fc.config.parse(JSON.replace("\"vsock\":null", "\"vsock\":{\"guest_cid\":3}"))
+    let .Err(e) = r else { fail std.NotFound {} }
+    assert e.what.contains("vsock")
+}
