@@ -38,8 +38,6 @@ const HUGE_FLAGS: i32 = 0x54040000
 /// `MAP_PRIVATE | MAP_ANONYMOUS`: a pool without enough huge pages fails here, not in the guest.
 const RESERVED: i32 = 0x22
 const MAP_FIXED: i32 = 16
-const MEMFD_CREATE: i64 = 319
-const FCNTL: i64 = 72
 /// `MAP_PRIVATE | MAP_NORESERVE`
 const FILE_FLAGS: i32 = 0x4002
 
@@ -66,11 +64,11 @@ fn new_memfd(size: u64, huge: str) -> i32 needs { fc.sys.Sys, std.Unsafe } fails
     name.put_bytes(0, std.bytes.of_str("guest_mem"))
     // Close on exec, allow sealing; and for huge pages MFD_HUGETLB | MFD_HUGE_2MB.
     let flags: u64 = 3 | (if huge == "2M" { 0x54000004 } else { 0 })
-    let fd = (fc.sys.Sys.syscall(MEMFD_CREATE, name.addr, flags, 0, 0, 0) ?? -1).to_i32()
+    let fd = (fc.sys.Sys.syscall(fc.arch.pick(319, 279), name.addr, flags, 0, 0, 0) ?? -1).to_i32()
     if fd < 0 { fail fc.sys.Error { what: "cannot create a memfd for guest memory" } }
     if (fc.sys.Sys.ftruncate(fd, size.to_i64()) ?? -1) != 0 { fail fc.sys.Error { what: "cannot size the memfd for guest memory" } }
     // F_ADD_SEALS: no shrinking, no growing, no more seals.
-    if (fc.sys.Sys.syscall(FCNTL, fd.to_u64(), 1033, 7, 0, 0) ?? -1) != 0 { fail fc.sys.Error { what: "cannot seal the memfd for guest memory" } }
+    if (fc.sys.Sys.syscall(fc.arch.pick(72, 25), fd.to_u64(), 1033, 7, 0, 0) ?? -1) != 0 { fail fc.sys.Error { what: "cannot seal the memfd for guest memory" } }
     fd
 }
 

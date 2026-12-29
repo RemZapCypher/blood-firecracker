@@ -1,0 +1,120 @@
+/// What the GDB server needs to know about aarch64: registers, address translation and debug
+/// exceptions, from `gdb/arch/aarch64.rs`. `b` is always scratch memory for one ioctl.
+namespace fc.gdb_arm
+
+const SET_GUEST_DEBUG: u64 = 0x4208ae9b
+const ENABLE: u32 = 1
+const STEP: u32 = 2
+const USE_SOFTWARE: u32 = 0x10000
+const USE_HARDWARE: u32 = 0x20000
+
+const CORE: u64 = fc.arm.X0
+const SP_EL1: u64 = CORE | 68
+const ELR_EL1: u64 = CORE | 70
+const SPSR_EL1: u64 = CORE | 72
+const SYSTEM: u64 = 0x6030000000130000
+const DEBUG_FEATURES: u64 = SYSTEM | 0xc028
+const SCTLR: u64 = SYSTEM | 0xc080
+const TTBR0: u64 = SYSTEM | 0xc100
+const TTBR1: u64 = SYSTEM | 0xc101
+const TCR: u64 = SYSTEM | 0xc102
+const ESR: u64 = SYSTEM | 0xc290
+const VBAR: u64 = SYSTEM | 0xc600
+
+/// `brk #0`.
+pub const BREAK: u32 = 0xd4200000
+/// The bits of PSTATE that hold off interrupts.
+pub const HOLD_OFF: u64 = 0xc0
+pub const TARGET: str = "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\"><architecture>aarch64</architecture></target>"
+/// GDB's registers here: x0 to x30, sp, pc and cpsr.
+pub const COUNT: u64 = 34
+
+/// The KVM register behind GDB's register `n`, for a vCPU with this PSTATE.
+fn register(n: u64, pstate: u64) -> u64 {
+    match n {
+        31 => if pstate & 0xf == 5 { SP_EL1 } else { fc.arm.SP },
+        32 => fc.arm.PC,
+        33 => fc.arm.PSTATE,
+        _ => CORE | (n * 2),
+    }
+}
+
+pub fn read(fd: i32, b: fc.sys.Raw) -> Vec<u8> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let pstate = fc.arm.get(fd, fc.arm.PSTATE, b)?
+    let out: Vec<u8> = []
+    for n in 0..COUNT - 1 { out.push_u64_le(fc.arm.get(fd, register(n, pstate), b)?) }
+    out.push_u32_le(pstate.to_u32())
+    out
+}
+
+/// Sets registers from `first` on, as far as `data` goes.
+pub fn write(fd: i32, first: u64, data: [u8], b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let pstate = fc.arm.get(fd, fc.arm.PSTATE, b)?
+    let at: u64 = 0
+    for n in first..COUNT {
+        let size: u64 = if n == COUNT - 1 { 4 } else { 8 }
+        if at + size > data.len() { break }
+        fc.arm.set(fd, register(n, pstate), if size == 4 { std.bytes.load_u32_le(data, at).to_u64() } else { std.bytes.load_u64_le(data, at) }, b)?
+        at += size
+    }
+}
+
+/// The guest physical address behind a virtual one, by a walk through the guest's page tables. Only
+/// pages of 4 KiB are known here, as in Firecracker.
+pub fn translate(m: fc.mem.GuestMemory, fd: i32, gva: u64, b: fc.sys.Raw) -> Option<u64> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if fc.arm.get(fd, SCTLR, b)? & 1 == 0 { return .Some(gva) }
+    let tcr = fc.arm.get(fd, TCR, b)?
+    // The kernel's half of the address space has its own tables.
+    let high = gva >> 55 & 1 == 1
+    let granule = if high { tcr >> 30 & 3 == 2 } else { tcr >> 14 & 3 == 0 }
+    let unused = if high { tcr >> 16 & 63 } else { tcr & 63 }
+    if !granule || unused < 16 || unused > 39 { return .None }
+    let table = fc.arm.get(fd, if high { TTBR1 } else { TTBR0 }, b)? & 0xfffffffff000
+    let bits = 64 - unused
+    // Each level translates 9 bits, the first one what is left.
+    let level = 4 - (bits - 12 + 8) / 9
+    let left = gva & ((1u64 << bits) - 1)
+    while level < 4 {
+        let shift = 12 + 9 * (3 - level)
+        let index = (left >> shift) & (if shift + 9 > bits { (1u64 << (bits - shift)) - 1 } else { 511 })
+        let entry = try { m.window(table + index * 8, 8)?.get64(0) } catch { fc.mem.BadAddress { .. } => return .None }
+        if entry & 1 == 0 { return .None }
+        let inside = (1u64 << shift) - 1
+        if level == 3 || entry & 2 == 0 {
+            if level == 0 || (level == 3 && entry & 2 == 0) { return .None }
+            return .Some((entry & 0xfffffffff000 & (std.u64.MAX ^ inside)) | (gva & inside))
+        }
+        table = entry & 0xfffffffff000
+        level += 1
+    }
+    .None
+}
+
+/// How many hardware breakpoints the CPU has.
+pub fn breakpoints(fd: i32, b: fc.sys.Raw) -> u64 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } { (fc.arm.get(fd, DEBUG_FEATURES, b)? >> 12 & 15) + 1 }
+
+/// Gives a vCPU its breakpoints: struct kvm_guest_debug, with the control registers at 8 and the
+/// addresses at 136.
+pub fn set_debug(fd: i32, hardware: [u64], software: bool, step: bool, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.clear()
+    b.put32(0, ENABLE | USE_HARDWARE | (if software { USE_SOFTWARE } else { 0 }) | (if step { STEP } else { 0 }))
+    for i in 0..hardware.len() {
+        // On, at EL0 and EL1, all four bytes of the instruction.
+        b.put64(8 + i * 8, 0x1e7)
+        b.put64(136 + i * 8, hardware[i])
+    }
+    let _ = fc.sys.ioctl(fd, SET_GUEST_DEBUG, b.addr, "cannot set breakpoints")?
+}
+
+/// Lets the guest have the breakpoint exception that stopped it, which KVM cannot inject: enters
+/// its handler as the CPU does. `syndrome` is what the exit said.
+pub fn deliver(fd: i32, syndrome: u32, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let pstate = fc.arm.get(fd, fc.arm.PSTATE, b)?
+    let handler: u64 = match pstate & 0x1f { 5 => 0x200, 4 => 0, 0 => 0x400, _ => 0x600 }
+    fc.arm.set(fd, ELR_EL1, fc.arm.get(fd, fc.arm.PC, b)?, b)?
+    fc.arm.set(fd, SPSR_EL1, pstate, b)?
+    fc.arm.set(fd, ESR, syndrome.to_u64(), b)?
+    fc.arm.set(fd, fc.arm.PC, fc.arm.get(fd, VBAR, b)? + handler, b)?
+    // EL1 with all exceptions masked. The privileged-access bit stays as it was.
+    fc.arm.set(fd, fc.arm.PSTATE, (pstate & 0x400000) | 0x3c5, b)?
+}

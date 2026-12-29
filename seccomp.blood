@@ -2,7 +2,7 @@
 /// From `src/seccompiler` and `vmm/src/seccomp.rs`; the compiler here replaces libseccomp.
 namespace fc.seccomp
 
-/// x86_64 system calls by number, from 0 and then from 424.
+/// System calls by number: from 0 on x86_64, from 0 on aarch64, and from 424 on both.
 const LOW: str = """
     read write open close stat fstat lstat poll lseek mmap mprotect munmap brk rt_sigaction rt_sigprocmask
     rt_sigreturn ioctl pread64 pwrite64 readv writev access pipe select sched_yield mremap msync mincore madvise
@@ -36,6 +36,36 @@ const LOW: str = """
     memfd_create kexec_file_load bpf execveat userfaultfd membarrier mlock2 copy_file_range preadv2 pwritev2
     pkey_mprotect pkey_alloc pkey_free statx io_pgetevents rseq
     """
+const LOW_ARM: str = """
+    io_setup io_destroy io_submit io_cancel io_getevents setxattr lsetxattr fsetxattr getxattr lgetxattr
+    fgetxattr listxattr llistxattr flistxattr removexattr lremovexattr fremovexattr getcwd lookup_dcookie
+    eventfd2 epoll_create1 epoll_ctl epoll_pwait dup dup3 fcntl inotify_init1 inotify_add_watch inotify_rm_watch
+    ioctl ioprio_set ioprio_get flock mknodat mkdirat unlinkat symlinkat linkat renameat umount2 mount
+    pivot_root nfsservctl statfs fstatfs truncate ftruncate fallocate faccessat chdir fchdir chroot fchmod
+    fchmodat fchownat fchown openat close vhangup pipe2 quotactl getdents64 lseek read write readv writev
+    pread64 pwrite64 preadv pwritev sendfile pselect6 ppoll signalfd4 vmsplice splice tee readlinkat newfstatat
+    fstat sync fsync fdatasync sync_file_range2 timerfd_create timerfd_settime timerfd_gettime utimensat acct
+    capget capset personality exit exit_group waitid set_tid_address unshare futex set_robust_list
+    get_robust_list nanosleep getitimer setitimer kexec_load init_module delete_module timer_create
+    timer_gettime timer_getoverrun timer_settime timer_delete clock_settime clock_gettime clock_getres
+    clock_nanosleep syslog ptrace sched_setparam sched_setscheduler sched_getscheduler sched_getparam
+    sched_setaffinity sched_getaffinity sched_yield sched_get_priority_max sched_get_priority_min
+    sched_rr_get_interval restart_syscall kill tkill tgkill sigaltstack rt_sigsuspend rt_sigaction
+    rt_sigprocmask rt_sigpending rt_sigtimedwait rt_sigqueueinfo rt_sigreturn setpriority getpriority reboot
+    setregid setgid setreuid setuid setresuid getresuid setresgid getresgid setfsuid setfsgid times setpgid
+    getpgid getsid setsid getgroups setgroups uname sethostname setdomainname getrlimit setrlimit getrusage
+    umask prctl getcpu gettimeofday settimeofday adjtimex getpid getppid getuid geteuid getgid getegid gettid
+    sysinfo mq_open mq_unlink mq_timedsend mq_timedreceive mq_notify mq_getsetattr msgget msgctl msgrcv msgsnd
+    semget semctl semtimedop semop shmget shmctl shmat shmdt socket socketpair bind listen accept connect
+    getsockname getpeername sendto recvfrom setsockopt getsockopt shutdown sendmsg recvmsg readahead brk munmap
+    mremap add_key request_key keyctl clone execve mmap fadvise64 swapon swapoff mprotect msync mlock munlock
+    mlockall munlockall mincore madvise remap_file_pages mbind get_mempolicy set_mempolicy migrate_pages
+    move_pages rt_tgsigqueueinfo perf_event_open accept4 recvmmsg arch_specific_syscall - - - - - - - - - - - -
+    - - - wait4 prlimit64 fanotify_init fanotify_mark name_to_handle_at open_by_handle_at clock_adjtime syncfs
+    setns sendmmsg process_vm_readv process_vm_writev kcmp finit_module sched_setattr sched_getattr renameat2
+    seccomp getrandom memfd_create bpf execveat userfaultfd membarrier mlock2 copy_file_range preadv2 pwritev2
+    pkey_mprotect pkey_alloc pkey_free statx io_pgetevents rseq
+    """
 const HIGH: str = """
     pidfd_send_signal io_uring_setup io_uring_enter io_uring_register open_tree move_mount fsopen fsconfig fsmount
     fspick pidfd_open clone3 close_range openat2 pidfd_getfd faccessat2 process_madvise epoll_pwait2 mount_setattr
@@ -46,6 +76,7 @@ const HIGH: str = """
     """
 
 const ARCH_X86_64: u32 = 0xc000003e
+const ARCH_AARCH64: u32 = 0xc00000b7
 const RET_KILL_PROCESS: u32 = 0x80000000
 const MAX_PROGRAM: u64 = 4096
 
@@ -72,7 +103,7 @@ pub struct Filters { vmm: Vec<u64>, vcpu: Vec<u64> }
 fn bad(why: str) -> fc.sys.Error { fc.sys.Error { what: "invalid seccomp filter: $why" } }
 
 pub fn number_of(name: str) -> Option<u32> {
-    for (list, first) in [(LOW, 0u32), (HIGH, 424u32)] {
+    for (list, first) in [(if fc.arch.is_arm() { LOW_ARM } else { LOW }, 0u32), (HIGH, 424u32)] {
         let n = first
         for w in std.text.split_whitespace(list) { if w == name { return .Some(n) }; n += 1 }
     }
@@ -184,7 +215,7 @@ fn compile(j: std.json.Cursor) -> Vec<u64> fails { std.json.Bad, fc.sys.Error } 
     if rules.len() == 0 && default == 0x7fff0000 { return [] }
     let out: Vec<Insn> = [
         Insn { code: LOAD, jt: 0, jf: 0, k: 4 },
-        Insn { code: IF_EQ, jt: 1, jf: 0, k: ARCH_X86_64 },
+        Insn { code: IF_EQ, jt: 1, jf: 0, k: fc.arch.pick(ARCH_X86_64, ARCH_AARCH64) },
         Insn { code: RETURN, jt: 0, jf: 0, k: RET_KILL_PROCESS },
         Insn { code: LOAD, jt: 0, jf: 0, k: 0 },
     ]
@@ -225,7 +256,7 @@ pub fn install(program: Vec<u64>, whole_process: bool) needs { fc.sys.Sys, std.U
     for i in 0..program.len() { buf.put64(16 + i * 8, program[i]) }
     // PR_SET_NO_NEW_PRIVS, then SECCOMP_SET_MODE_FILTER, with SECCOMP_FILTER_FLAG_TSYNC for all threads.
     let done = (fc.sys.Sys.prctl(38, 1, 0, 0, 0) ?? -1) == 0
-    let set = done && (fc.sys.Sys.syscall(317, 1, if whole_process { 1 } else { 0 }, buf.addr, 0, 0) ?? -1) == 0
+    let set = done && (fc.sys.Sys.syscall(fc.arch.pick(317, 277), 1, if whole_process { 1 } else { 0 }, buf.addr, 0, 0) ?? -1) == 0
     let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1
     if !set { fail fc.sys.Error { what: "cannot install the seccomp filter" } }
 }

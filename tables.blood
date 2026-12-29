@@ -165,7 +165,7 @@ pub fn dsdt_body(slots: Vec<MmioSlot>, last_bus: Option<u8>) -> Vec<u8> {
     }
     let com: Vec<u8> = []
     let com_res: Vec<u8> = []
-    res_interrupt(mut com_res, fc.layout.GSI_COM1)
+    res_interrupt(mut com_res, fc.layout.gsi_uart())
     res_io(mut com_res, 0x3f8, 8)
     aml_name(mut com, "_HID", eisa_id("PNP0501"))
     aml_name(mut com, "_UID", [0x0a, 0])
@@ -177,7 +177,7 @@ pub fn dsdt_body(slots: Vec<MmioSlot>, last_bus: Option<u8>) -> Vec<u8> {
     let ps2_res: Vec<u8> = []
     res_io(mut ps2_res, 0x60, 1)
     res_io(mut ps2_res, 0x64, 1)
-    res_interrupt(mut ps2_res, fc.layout.GSI_KBD)
+    res_interrupt(mut ps2_res, fc.layout.gsi_button())
     aml_name(mut ps2, "_HID", eisa_id("PNP0303"))
     // Method (_STA) { Return (0x0F) }
     ps2.push_bytes([0x14, 9])
@@ -208,7 +208,7 @@ fn generation_devices(mut out: Vec<u8>) {
     aml_name(mut gen, "_CID", aml_str("VM_Gen_Counter"))
     aml_name(mut gen, "_DDN", aml_str("VM_Gen_Counter"))
     let pair: Vec<u8> = [2]
-    pair.push_bytes(aml_u32(fc.layout.VMGENID_ADDR.to_u32()))
+    pair.push_bytes(aml_u32(fc.layout.vmgenid_addr().to_u32()))
     pair.push_bytes(aml_u32(0))
     let package: Vec<u8> = [0x12]
     package.push_bytes(with_pkg_length(pair))
@@ -224,22 +224,22 @@ fn generation_devices(mut out: Vec<u8>) {
     clock.push_bytes([0, 0xa4, 0x0a, 0x0f])
     // A fixed, cacheable, read-only memory range: a DWord address space descriptor.
     let range: Vec<u8> = [0x87, 23, 0, 0, 0x0c, 2]
-    for v in [0u32, fc.layout.VMCLOCK_ADDR.to_u32(), fc.layout.VMCLOCK_ADDR.to_u32() + 0xfff, 0, 0x1000] { range.push_u32_le(v) }
+    for v in [0u32, fc.layout.vmclock_addr().to_u32(), fc.layout.vmclock_addr().to_u32() + 0xfff, 0, 0x1000] { range.push_u32_le(v) }
     aml_name(mut clock, "_CRS", aml_resources(range))
     aml_device(mut out, "VCLK", clock)
 
     let events: Vec<u8> = []
     aml_name(mut events, "_HID", aml_str("ACPI0013"))
     let lines: Vec<u8> = []
-    res_interrupt(mut lines, fc.layout.GSI_VMGENID)
-    res_interrupt(mut lines, fc.layout.GSI_VMCLOCK)
+    res_interrupt(mut lines, fc.layout.gsi_vmgenid())
+    res_interrupt(mut lines, fc.layout.gsi_vmclock())
     aml_name(mut events, "_CRS", aml_resources(lines))
     // Method (_EVT, 1, Serialized)
     let method: Vec<u8> = []
     method.push_bytes(b"_EVT")
     method.push(9)
-    aml_notify_on(mut method, fc.layout.GSI_VMGENID, "VGEN")
-    aml_notify_on(mut method, fc.layout.GSI_VMCLOCK, "VCLK")
+    aml_notify_on(mut method, fc.layout.gsi_vmgenid(), "VGEN")
+    aml_notify_on(mut method, fc.layout.gsi_vmclock(), "VCLK")
     events.push(0x14)
     events.push_bytes(with_pkg_length(method))
     aml_device(mut out, "GED_", events)
@@ -268,12 +268,12 @@ fn pci_bridge(mut out: Vec<u8>, last_bus: u8) {
     res_word(mut res, 2, 0, 0, last_bus.to_u16())
     res_io(mut res, 0xcf8, 8)
     res.push_bytes([0x86, 9, 0, 1])
-    res.push_u32_le(fc.layout.PCI_MMCONFIG_START.to_u32())
+    res.push_u32_le(fc.layout.mmconfig_start().to_u32())
     res.push_u32_le(fc.layout.PCI_MMCONFIG_SIZE.to_u32())
     // Uncached, writable memory below 4 GiB, and prefetchable memory above it.
     res.push_bytes([0x87, 23, 0, 0, 0x0c, 1])
-    let low = fc.layout.MMIO_DEVICES_START
-    for v in [0u64, low, fc.layout.PCI_MMCONFIG_START - 1, 0, fc.layout.PCI_MMCONFIG_START - low] { res.push_u32_le(v.to_u32()) }
+    let low = fc.layout.devices_start()
+    for v in [0u64, low, fc.layout.mmconfig_start() - 1, 0, fc.layout.mmconfig_start() - low] { res.push_u32_le(v.to_u32()) }
     res.push_bytes([0x8a, 43, 0, 0, 0x0c, 7])
     let high = fc.layout.MMIO64_MEM_START
     for v in [0u64, high, high * 2 - 1, 0, high] { res.push_u64_le(v) }
@@ -287,7 +287,7 @@ fn pci_bridge(mut out: Vec<u8>, last_bus: u8) {
 fn mcfg_body(last_bus: u8) -> Vec<u8> {
     let b: Vec<u8> = []
     b.push_u64_le(0)
-    b.push_u64_le(fc.layout.PCI_MMCONFIG_START)
+    b.push_u64_le(fc.layout.mmconfig_start())
     b.push_bytes([0, 0, 0, last_bus, 0, 0, 0, 0])
     b
 }

@@ -149,7 +149,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
         // Checked before anything starts, so that a bad filter never means no filter.
         let filters = if o.no_filter { fc.seccomp.Filters { vmm: [], vcpu: [] } }
-            else { fc.seccomp.parse(if o.filter == "" { fc.filters.DEFAULT } else { read_file(o.filter)? })? }
+            else { fc.seccomp.parse(if o.filter == "" { fc.filters.built_in() } else { read_file(o.filter)? })? }
         provide { std.Unsafe } { provide { fc.sys.Sys, fc.kvm.Kvm, std.tasks.PoolTasks } {
             let api = fc.http.open(if o.no_api { .None } else { .Some(o.sock) }, o.payload)?
             let vm = if o.config == "" { fc.control.configure(mut c, mut api)? } else { fc.vmm.build(c)? }

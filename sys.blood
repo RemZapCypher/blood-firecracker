@@ -7,6 +7,8 @@ pub const O_RDWR: i32 = 2
 pub const O_CREAT: i32 = 64
 pub const O_TRUNC: i32 = 512
 pub const O_CLOEXEC: i32 = 524288
+/// `O_NOFOLLOW`, whose value depends on the CPU.
+pub fn no_follow() -> i32 { fc.arch.pick(0x20000, 0x8000) }
 pub const PROT_RW: i32 = 3
 pub const MAP_SHARED: i32 = 1
 /// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE`, what guest RAM and scratch buffers use.
@@ -154,8 +156,14 @@ pub fn read_text(path: str) -> str needs { Sys, std.Unsafe } fails { Error } {
     if size == 0 || size > 67108864 { fail Error { what: "$path is empty or too large" } }
     let buf = alloc(size)?
     defer { let _ = Sys.munmap(buf.addr, buf.len) ?? -1 }
-    if !read_exact(fd, buf, 0) { fail Error { what: "cannot read $path" } }
-    std.bytes.to_str(buf.to_vec()) ?? { fail Error { what: "$path is not UTF-8" } }
+    // Files in /sys claim to be longer than they are.
+    let done: u64 = 0
+    while done < size {
+        let n = Sys.pread(fd, buf.addr + done, size - done, done.to_i64()) ?? { fail Error { what: "cannot read $path" } }
+        if n == 0 { break }
+        done += n.to_u64()
+    }
+    std.bytes.to_str(buf.sub(0, done).to_vec()) ?? { fail Error { what: "$path is not UTF-8" } }
 }
 
 /// Opens `path`, naming it in the failure. A file it creates is readable by all, writable by us.

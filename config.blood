@@ -256,6 +256,16 @@ pub fn Config.template(c: Config, host: Vec<fc.cpuid.Leaf>) -> fc.template.Templ
     fc.template.named(c.cpu_template, vendor, version)?
 }
 
+/// The template to apply to an aarch64 vCPU. Which CPU the host has comes from the kernel, or from the
+/// copy of its answer that the jailer made.
+pub fn Config.arm_template(c: Config) -> fc.template.Template needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if c.cpu_config != "" { return fc.template.parse(c.cpu_config)? }
+    if c.cpu_template == "" { return fc.template.none() }
+    let text = std.text.trim(fc.sys.read_text("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1")?)
+    let midr = fc.template.wide_number(text, std.u64.MAX)?
+    fc.template.named_arm(c.cpu_template, midr)?
+}
+
 /// Sets the machine's shape: all of it (`whole`), or only the fields given.
 pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails { std.json.Bad, fc.sys.Error } {
     known(j, ["vcpu_count", "mem_size_mib", "smt", "huge_pages", "track_dirty_pages", "cpu_template", "pcie_hotplug_ports", "mem_backend", "gdb_socket_path"])?
@@ -267,6 +277,7 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
     if whole || j.opt_field("vcpu_count")? is .Some(_) { vcpus = j.field("vcpu_count")?.as_u64()?; given = true }
     if whole || j.opt_field("mem_size_mib")? is .Some(_) { mem = j.field("mem_size_mib")?.as_u64()?; given = true }
     if j.opt_bool("smt")? is .Some(b) { smt = b; given = true }
+    if smt && fc.arch.is_arm() { fail invalid("Enabling simultaneous multithreading is not supported on aarch64.") }
     if j.opt_bool("track_dirty_pages")? is .Some(b) {
         track = b
         given = true
@@ -279,7 +290,7 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
     }
     let template: Option<str> = if whole { .Some("") } else { .None }
     if j.opt_str("cpu_template")? is .Some(v) {
-        if !one_of(v, ["None", "C3", "T2", "T2S", "T2CL", "T2A"]) { fail invalid("unknown cpu_template $v") }
+        if !one_of(v, fc.template.names()) { fail invalid("unknown cpu_template $v") }
         template = .Some(if v == "None" { "" } else { v })
         given = true
     }
@@ -443,7 +454,7 @@ pub fn Config.forget(mut c: Config, what: str, id: str) {
 /// Refuses one device more than the transport takes. Hot-plugged ones do not count against the
 /// PCI root bus, so that is checked when it is built.
 fn Config.check_room(c: Config) fails { fc.sys.Error } {
-    let most: u64 = if c.pci { 2 * fc.pci.MAX_ON_ROOT } else { 17 }
+    let most: u64 = if c.pci { 2 * fc.pci.MAX_ON_ROOT } else { fc.arch.pick(17, 91) }
     if c.device_count() >= most { fail invalid("too many devices: at most $most") }
 }
 
@@ -583,6 +594,11 @@ pub fn Config.cmdline(c: Config, root_read_only: bool) -> str {
     }
     for i in 0..c.pmems.len() {
         if c.pmems[i].root { out.push(" root=/dev/pmem$i ${if c.pmems[i].read_only { "ro" } else { "rw" }}") }
+    }
+    if fc.arch.is_arm() {
+        // A device tree describes the devices.
+        if out.contains("console=") { out.push(" earlycon=uart,mmio,0x40002000") }
+        return out
     }
     // The guest finds PCI devices by itself.
     for i in 0..(if c.pci { 0 } else { c.device_count() }) {

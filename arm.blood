@@ -1,0 +1,265 @@
+/// aarch64 vCPUs: starting them, and saving and restoring them. From `arch/aarch64/{vcpu,vm,regs}.rs`.
+namespace fc.arm
+
+const PREFERRED_TARGET: u64 = 0x8020aeaf
+const VCPU_INIT: u64 = 0x4020aeae
+const VCPU_FINALIZE: u64 = 0x4004aec2
+const GET_REG_LIST: u64 = 0xc008aeb0
+const GET_ONE_REG: u64 = 0x4010aeab
+const SET_ONE_REG: u64 = 0x4010aeac
+const GET_MP_STATE: u64 = 0x8004ae98
+const SET_MP_STATE: u64 = 0x4004ae99
+
+/// IOEVENTFD, IRQFD, USER_MEMORY, ARM_PSCI_0_2, DEVICE_CTRL, MP_STATE, ONE_REG.
+pub const REQUIRED_CAPS: [u64; 7] = [36, 32, 3, 102, 89, 14, 70]
+const CAP_IPA_SIZE: u64 = 165
+const CAP_COUNTER_OFFSET: u64 = 227
+const CAP_WRITABLE_ID: u64 = 239
+
+// Bits of the first word of features in struct kvm_vcpu_init.
+const POWER_OFF: u32 = 1
+const PSCI_0_2: u32 = 4
+const PMU: u32 = 8
+const SVE: u32 = 16
+
+const CORE: u64 = 0x6030000000100000
+const SYSTEM: u64 = 0x6030000000130000
+/// x0, sp, pc and pstate of struct kvm_regs; x1 to x30 follow x0, two numbers apart.
+pub const X0: u64 = CORE
+pub const SP: u64 = CORE | 62
+pub const PC: u64 = CORE | 64
+pub const PSTATE: u64 = CORE | 66
+const MPIDR: u64 = SYSTEM | 0xc005
+const CLIDR: u64 = SYSTEM | 0xc801
+pub const TIMER_CNT: u64 = SYSTEM | 0xdf1a
+pub const PTIMER_CNT: u64 = SYSTEM | 0xdf01
+const SVE_LENGTHS: u64 = 0x606000000015ffff
+/// Interrupts masked, at EL1 with its own stack pointer.
+const BOOT_PSTATE: u64 = 0x3c5
+
+/// How to initialize a vCPU: struct kvm_vcpu_init, without POWER_OFF.
+pub const INIT_SIZE: u64 = 32
+
+/// What an aarch64 VM has besides its vCPUs. `init` is empty on x86_64.
+pub struct Machine { gic: fc.gic.Gic = fc.gic.Gic {}, init: Vec<u32> = [], steal_time: bool = false }
+
+/// The size of register `id` in bytes, as its number says.
+pub fn size_of(id: u64) -> u64 { 1 << ((id >> 52) & 15) }
+
+/// Copies register `id` of vCPU `fd` to 64 in `b`.
+fn read(fd: i32, id: u64, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.put64(0, id)
+    b.put64(8, b.addr + 64)
+    let _ = fc.sys.ioctl(fd, GET_ONE_REG, b.addr, "cannot read vCPU register ${hex(id)}")?
+}
+
+/// Sets register `id` of vCPU `fd` from 64 in `b`.
+fn write(fd: i32, id: u64, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.put64(0, id)
+    b.put64(8, b.addr + 64)
+    let _ = fc.sys.ioctl(fd, SET_ONE_REG, b.addr, "cannot set vCPU register ${hex(id)}")?
+}
+
+fn hex(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+
+pub fn get(fd: i32, id: u64, b: fc.sys.Raw) -> u64 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.put64(64, 0)
+    read(fd, id, b)?
+    b.get64(64)
+}
+
+pub fn set(fd: i32, id: u64, v: u64, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.put64(64, v)
+    write(fd, id, b)?
+}
+
+/// Creates a VM on a host that has every required capability; `caps` adds to them, or drops some.
+pub fn setup_vm(kvm: i32) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    // 40 bits of guest addresses, which is type 0, or as many as the host can do.
+    let bits = fc.sys.ioctl(kvm, fc.kvm.CHECK_EXTENSION, CAP_IPA_SIZE, "cannot query KVM")?.to_u64()
+    let vm = fc.sys.ioctl(kvm, fc.kvm.CREATE_VM, if bits > 0 && bits < 40 { bits } else { 0 }, "cannot create the VM")?
+    // Lets a snapshot from another CPU implementation set the ID registers. Older hosts lack it.
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    b.put32(0, CAP_WRITABLE_ID.to_u32())
+    if (fc.sys.Sys.ioctl(vm, fc.kvm.CHECK_EXTENSION, CAP_WRITABLE_ID) ?? 0) == 1 { let _ = fc.sys.Sys.ioctl(vm, fc.kvm.ENABLE_CAP, b.addr) ?? -1 }
+    vm
+}
+
+fn init_vcpu(v: fc.vmm.Vcpu, init: Vec<u32>, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if init.len() != 8 { fail fc.sys.Error { what: "invalid vCPU features" } }
+    if init[1] & PMU != 0 { fail fc.sys.Error { what: "the PMUv3 vCPU feature is not supported" } }
+    for i in 0..8 { b.put32(i * 4, init[i]) }
+    // Every vCPU but the first waits for the guest to start it.
+    if v.index > 0 { b.put32(4, init[1] | POWER_OFF) }
+    let _ = fc.sys.ioctl(v.fd, VCPU_INIT, b.addr, "cannot initialize vCPU ${v.index}")?
+}
+
+fn finalize(v: fc.vmm.Vcpu, init: Vec<u32>, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if init[1] & SVE == 0 { return }
+    b.put32(0, 4)
+    let _ = fc.sys.ioctl(v.fd, VCPU_FINALIZE, b.addr, "cannot finalize SVE on vCPU ${v.index}")?
+}
+
+/// Lets the guest see how much time the host stole from vCPU `v`.
+fn enable_steal_time(v: fc.vmm.Vcpu, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.put64(64, fc.layout.ARM_STEAL_TIME + v.index.to_u64() * 64)
+    fc.gic.attr(v.fd, fc.gic.SET_ATTR, 2, 0, b)?
+}
+
+/// Makes the vCPUs of `vm` ready for a kernel at `entry`, or leaves them at reset without one.
+pub fn start(vm: i32, vcpus: Vec<fc.vmm.Vcpu>, t: fc.template.Template, entry: u64, fdt: u64) -> Machine needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    let m = Machine { gic: fc.gic.create(vm, vcpus.len())? }
+    let _ = fc.sys.ioctl(vm, PREFERRED_TARGET, b.addr, "cannot find out the host's CPU type")?
+    for i in 0..8 { m.init.push(b.get32(i * 4)) }
+    m.init[1] |= PSCI_0_2
+    for f in t.features { let i = f.index.to_u64() + 1; m.init[i] = (m.init[i] & (std.u32.MAX ^ f.mask)) | f.value }
+    for v in vcpus { init_vcpu(v, m.init, b)?; finalize(v, m.init, b)? }
+    // A template changes what the first vCPU has; the others get the same.
+    for c in t.regs {
+        b.put64(64, 0)
+        b.put64(72, 0)
+        try { read(vcpus[0].fd, c.id, b)? } catch { fc.sys.Error { .. } => fail fc.sys.Error { what: "Template changes a register not supported by KVM: ${hex(c.id)}" } }
+        for i in 0..2 { b.put64(64 + i * 8, (b.get64(64 + i * 8) & (std.u64.MAX ^ c.mask[i])) | c.value[i]) }
+        for v in vcpus { write(v.fd, c.id, b)? }
+    }
+    for v in vcpus { set(v.fd, PSTATE, BOOT_PSTATE, b)? }
+    set(vcpus[0].fd, PC, entry, b)?
+    set(vcpus[0].fd, X0, fdt, b)?
+    // The guest's physical counter starts from 0 too, where the host can offset it.
+    if (fc.sys.Sys.ioctl(vm, fc.kvm.CHECK_EXTENSION, CAP_COUNTER_OFFSET) ?? 0) > 0 { set(vcpus[0].fd, PTIMER_CNT, 0, b)? }
+    b.put32(0, 0)
+    b.put32(4, 2)
+    b.put64(8, 0)
+    b.put64(16, 0)
+    m.steal_time = (fc.sys.Sys.ioctl(vcpus[0].fd, fc.gic.HAS_ATTR, b.addr) ?? -1) == 0
+    if m.steal_time { for v in vcpus { enable_steal_time(v, b)? } }
+    m
+}
+
+pub fn mpidrs(vcpus: Vec<fc.vmm.Vcpu>) -> Vec<u64> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    let out: Vec<u64> = []
+    for v in vcpus { out.push(get(v.fd, MPIDR, b)?) }
+    out
+}
+
+/// Makes the cache levels the vCPUs report match those of the host, which the device tree describes.
+/// KVM may invent others; a host that does not let it be changed keeps its own.
+pub fn describe_caches(vcpus: Vec<fc.vmm.Vcpu>, caches: Vec<fc.fdt.Cache>) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let host = fc.fdt.cache_levels(caches)
+    if host & 7 == 0 { return }
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    let own = try { get(vcpus[0].fd, CLIDR, b)? } catch { fc.sys.Error { .. } => return }
+    // The type of each level, and the level of coherency.
+    let bits: u64 = 0x71fffff
+    let next = (own & (std.u64.MAX ^ bits)) | (host & bits)
+    if next == own { return }
+    for v in vcpus { try { set(v.fd, CLIDR, next, b)? } catch { fc.sys.Error { .. } => return } }
+}
+
+/// The numbers of all registers of vCPU `fd`.
+pub fn registers(fd: i32) -> Vec<u64> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let list = fc.sys.alloc(65536)?
+    defer { let _ = fc.sys.Sys.munmap(list.addr, list.len) ?? -1 }
+    list.put64(0, 8000)
+    let _ = fc.sys.ioctl(fd, GET_REG_LIST, list.addr, "cannot list the vCPU registers")?
+    let out: Vec<u64> = []
+    for i in 0..list.get64(0) { out.push(list.get64(8 + i * 8)) }
+    out
+}
+
+/// The value of register `id`, whatever its size.
+pub fn value(fd: i32, id: u64, b: fc.sys.Raw) -> Vec<u8> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if size_of(id) > 2048 { fail fc.sys.Error { what: "vCPU register ${hex(id)} is too large" } }
+    read(fd, id, b)?
+    b.sub(64, size_of(id)).to_vec()
+}
+
+// --- Snapshots ---
+
+/// Saves vCPU `v`; `counters` holds those of a guest that was restored and has not run yet.
+pub fn save_vcpu(mut out: Vec<u8>, v: fc.vmm.Vcpu, counters: Vec<(u64, u64)>, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let _ = fc.sys.ioctl(v.fd, GET_MP_STATE, b.addr, "cannot read the state of vCPU ${v.index}")?
+    out.push_u32_le(b.get32(0))
+    let list = registers(v.fd)?
+    out.push_u32_le(list.len().to_u32())
+    for id in list {
+        out.push_u64_le(id)
+        let bytes = value(v.fd, id, b)?
+        for (which, was) in counters { if which == id { bytes.clear(); bytes.push_u64_le(was) } }
+        fc.state.put_blob(mut out, bytes)
+    }
+}
+
+/// Restores vCPU `v`; answers its counters.
+fn restore_vcpu(mut r: fc.state.Reader, v: fc.vmm.Vcpu, init: Vec<u32>, b: fc.sys.Raw) -> Vec<(u64, u64)> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let mp = r.u32()?
+    let regs: Vec<(u64, Vec<u8>)> = []
+    for _ in 0..r.u32()? {
+        let id = r.u64()?
+        let bytes = r.blob()?
+        if bytes.len() > 2048 || bytes.len() != size_of(id) { fail fc.sys.Error { what: "invalid snapshot: vCPU register ${hex(id)} has a bad size" } }
+        regs.push((id, bytes))
+    }
+    init_vcpu(v, init, b)?
+    // The vector lengths must be known before SVE is finalized, and cannot change after.
+    for (id, bytes) in regs { if id == SVE_LENGTHS { b.put_bytes(64, bytes); write(v.fd, id, b)? } }
+    finalize(v, init, b)?
+    let counters: Vec<(u64, u64)> = []
+    for (id, bytes) in regs {
+        if id == SVE_LENGTHS { continue }
+        if id == TIMER_CNT || id == PTIMER_CNT { counters.push((id, std.bytes.load_u64_le(bytes, 0))) }
+        b.put_bytes(64, bytes)
+        write(v.fd, id, b)?
+    }
+    b.put32(0, mp)
+    let _ = fc.sys.ioctl(v.fd, SET_MP_STATE, b.addr, "cannot set the state of vCPU ${v.index}")?
+    counters
+}
+
+pub fn save(mut out: Vec<u8>, m: Machine, vcpus: Vec<fc.vmm.Vcpu>, counters: Vec<(u64, u64)>, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    for w in m.init { out.push_u32_le(w) }
+    fc.state.put_flag(mut out, m.steal_time)
+    for v in vcpus { save_vcpu(mut out, v, counters, b)? }
+    m.gic.save(mpidrs(vcpus)?, mut out, b)?
+}
+
+/// Restores what `save` saved; answers the first vCPU's counters, which are the guest's.
+pub fn restore(mut r: fc.state.Reader, vm: i32, vcpus: Vec<fc.vmm.Vcpu>, b: fc.sys.Raw) -> (Machine, Vec<(u64, u64)>) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let m = Machine { gic: fc.gic.create(vm, vcpus.len())? }
+    for _ in 0..8 { m.init.push(r.u32()?) }
+    m.steal_time = r.flag()?
+    let first: Vec<(u64, u64)> = []
+    for v in vcpus {
+        let c = restore_vcpu(mut r, v, m.init, b)?
+        if v.index == 0 { first = move c }
+        if m.steal_time { enable_steal_time(v, b)? }
+    }
+    m.gic.restore(mpidrs(vcpus)?, mut r, b)?
+    (m, first)
+}
+
+/// Sets the guest's counters. They count on from there, even while it is paused.
+pub fn set_counters(vcpus: Vec<fc.vmm.Vcpu>, counters: Vec<(u64, u64)>, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    for (id, v) in counters { set(vcpus[0].fd, id, v, b)? }
+}
+
+/// Puts what `save` wrote, up to the interrupt controller, into words.
+pub fn describe(mut r: fc.state.Reader, vcpus: u64, mut out: str) fails { fc.sys.Error } {
+    out.push("vcpu_init:")
+    for _ in 0..8 { out.push(" ${hex(r.u32()?.to_u64())}") }
+    out.push("\nsteal_time: ${r.flag()?}\n")
+    for i in 0..vcpus {
+        out.push("vcpu $i:\n  mp_state: ${r.u32()?}\n")
+        for _ in 0..r.u32()? {
+            let id = r.u64()?
+            let bytes = r.blob()?
+            out.push("  ${hex(id)}: ${if bytes.len() == 8 { hex(std.bytes.load_u64_le(bytes, 0)) } else { std.text.to_hex(bytes) }}\n")
+        }
+    }
+}

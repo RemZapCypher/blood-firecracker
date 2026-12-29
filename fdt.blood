@@ -1,0 +1,340 @@
+/// The flattened device tree that tells an aarch64 kernel about its machine, from
+/// `arch/aarch64/{fdt,cache_info}.rs`.
+namespace fc.fdt
+
+// References between nodes.
+const GIC: u32 = 1
+const CLOCK: u32 = 2
+const MSI: u32 = 3
+const GPIO: u32 = 4
+const LAST_CACHE: u64 = 4000
+
+const SPI: u32 = 0
+const PPI: u32 = 1
+const EDGE: u32 = 1
+const LEVEL: u32 = 4
+const KEY_POWER: u32 = 116
+
+pub struct Tree { nodes: Vec<u8> = [], names: Vec<u8> = [] }
+
+fn be32(mut out: Vec<u8>, v: u32) { for i in 0..4u32 { out.push((v >> (24 - i * 8)).to_u8()) } }
+fn pad(mut out: Vec<u8>) { while out.len() % 4 != 0 { out.push(0) } }
+
+fn Tree.begin(mut t: Tree, name: str) {
+    be32(mut t.nodes, 1)
+    t.nodes.push_bytes(std.bytes.of_str(name))
+    t.nodes.push(0)
+    pad(mut t.nodes)
+}
+
+fn Tree.end(mut t: Tree) { be32(mut t.nodes, 2) }
+
+fn Tree.put(mut t: Tree, name: str, value: [u8]) {
+    be32(mut t.nodes, 3)
+    be32(mut t.nodes, value.len().to_u32())
+    be32(mut t.nodes, t.names.len().to_u32())
+    t.names.push_bytes(std.bytes.of_str(name))
+    t.names.push(0)
+    t.nodes.push_bytes(value)
+    pad(mut t.nodes)
+}
+
+fn Tree.flag(mut t: Tree, name: str) { t.put(name, []) }
+
+fn Tree.text(mut t: Tree, name: str, value: str) {
+    let b: Vec<u8> = []
+    b.push_bytes(std.bytes.of_str(value))
+    b.push(0)
+    t.put(name, b)
+}
+
+fn Tree.words(mut t: Tree, name: str, values: [u32]) {
+    let b: Vec<u8> = []
+    for v in values { be32(mut b, v) }
+    t.put(name, b)
+}
+
+fn Tree.longs(mut t: Tree, name: str, values: [u64]) {
+    let b: Vec<u8> = []
+    for v in values { be32(mut b, (v >> 32).to_u32()); be32(mut b, v.to_u32()) }
+    t.put(name, b)
+}
+
+/// The whole blob: header, no reserved memory, nodes, names.
+pub fn Tree.finish(t: Tree) -> Vec<u8> {
+    let nodes = t.nodes.clone()
+    be32(mut nodes, 9)
+    let at_nodes: u64 = 40 + 16
+    let at_names = at_nodes + nodes.len()
+    let out: Vec<u8> = []
+    for v in [0xd00dfeedu64, at_names + t.names.len(), at_nodes, at_names, 40, 17, 16, 0, t.names.len(), nodes.len()] { be32(mut out, v.to_u32()) }
+    for _ in 0..16 { out.push(0) }
+    out.push_bytes(nodes)
+    out.push_bytes(t.names)
+    out
+}
+
+// --- Caches ---
+
+/// One cache of the host's first CPU. `kind` is Instruction, Data or Unified; sizes are 0 if unknown.
+pub struct Cache { level: u32, kind: str, size: u32 = 0, sets: u32 = 0, line: u32 = 0, sharers: u64 = 1 }
+
+fn field(index: u64, name: str) -> Option<str> needs { fc.sys.Sys, std.Unsafe } {
+    try { .Some(std.text.trim(fc.sys.read_text("/sys/devices/system/cpu/cpu0/cache/index$index/$name")?)) } catch { fc.sys.Error { .. } => .None }
+}
+
+fn bad(name: str, v: str) -> fc.sys.Error { fc.sys.Error { what: "the host describes a cache with $name \"$v\"" } }
+
+fn count(name: str, v: str) -> u32 fails { fc.sys.Error } { (std.text.parse_u64(v) ?? { fail bad(name, v) }).to_u32() }
+
+/// How many CPUs a mask such as `00000000,0000000f` names.
+pub fn mask_size(mask: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(mask) {
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { 0 }
+        n += std.u8.popcount(d).to_u64()
+    }
+    n
+}
+
+/// Reads `48K` or `1M`.
+pub fn cache_size(v: str) -> u32 fails { fc.sys.Error } {
+    let unit: u32 = if v.ends_with("K") { 1024 } else if v.ends_with("M") { 1048576 } else { fail bad("size", v) }
+    count("size", v[0..v.len() - 1])?.wrapping_mul(unit)
+}
+
+/// The caches the host describes; none on one that describes none.
+pub fn host_caches() -> Vec<Cache> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let out: Vec<Cache> = []
+    for i in 0..8 {
+        let .Some(level) = field(i, "level") else { break }
+        let .Some(kind) = field(i, "type") else { break }
+        if kind != "Instruction" && kind != "Data" && kind != "Unified" { fail bad("type", kind) }
+        let c = Cache { level: count("level", level)?, kind }
+        if c.level < 1 || c.level > 7 { fail bad("level", level) }
+        if field(i, "size") is .Some(v) { c.size = cache_size(v)? }
+        if field(i, "number_of_sets") is .Some(v) { c.sets = count("number_of_sets", v)? }
+        if field(i, "coherency_line_size") is .Some(v) { c.line = count("coherency_line_size", v)? }
+        if field(i, "shared_cpu_map") is .Some(v) { c.sharers = mask_size(v); if c.sharers == 0 { fail bad("shared_cpu_map", v) } }
+        out.push(move c)
+    }
+    out
+}
+
+/// The caches as CLIDR_EL1 describes them: a type for each level, and how many levels there are.
+pub fn cache_levels(caches: Vec<Cache>) -> u64 {
+    let out: u64 = 0
+    for level in 1..8u32 {
+        let kind: u64 = 0
+        for c in caches {
+            if c.level != level { continue }
+            if c.kind == "Unified" { kind = 4 } else if kind < 4 { kind |= if c.kind == "Data" { 2 } else { 1 } }
+        }
+        if kind == 0 { break }
+        out = (out & 0x1fffff) | (kind << ((level - 1) * 3).to_u64()) | (level.to_u64() << 24)
+    }
+    out
+}
+
+fn Tree.cache(mut t: Tree, c: Cache) {
+    let p = match c.kind { "Instruction" => "i-", "Data" => "d-", _ => "" }
+    if c.size > 0 { t.words("${p}cache-size", [c.size]) }
+    if c.line > 0 { t.words("${p}cache-line-size", [c.line]) }
+    if c.sets > 0 { t.words("${p}cache-sets", [c.sets]) }
+}
+
+fn Tree.cpus(mut t: Tree, mpidrs: Vec<u64>, caches: Vec<Cache>) {
+    t.begin("cpus")
+    t.words("#address-cells", [2])
+    t.words("#size-cells", [0])
+    for i in 0..mpidrs.len() {
+        t.begin("cpu@${std.text.fmt_hex_u64(i, 1)}")
+        t.text("device_type", "cpu")
+        t.text("compatible", "arm,arm-v8")
+        t.text("enable-method", "psci")
+        t.longs("reg", [mpidrs[i] & 0x7fffff])
+        for c in caches { if c.level == 1 { t.cache(c) } }
+        // A cache is a node under the first CPU that shares it; each level names the next.
+        let last: u32 = 1
+        let open = false
+        for c in caches {
+            if c.level < 2 { continue }
+            let id = (LAST_CACHE - mpidrs.len() * (c.level - 2).to_u64() - i / c.sharers).to_u32()
+            if last != c.level {
+                t.words("next-level-cache", [id])
+                if open { t.end(); open = false }
+            }
+            if i % c.sharers != 0 { continue }
+            if open { t.end() }
+            t.begin("l${c.level}-${i / c.sharers}-cache")
+            open = true
+            t.words("phandle", [id])
+            t.text("compatible", "cache")
+            t.words("cache-level", [c.level])
+            t.cache(c)
+            if c.kind == "Unified" { t.flag("cache-unified") }
+            last = c.level
+        }
+        if open { t.end() }
+        t.end()
+    }
+    t.end()
+}
+
+// --- The machine ---
+
+fn at(name: str, addr: u64) -> str { "$name@${std.text.fmt_hex_u64(addr, 1)}" }
+
+/// A device with the bus clock and the PrimeCell identification registers, or the serial port.
+fn Tree.device(mut t: Tree, name: str, compatible: str, addr: u64, gsi: Option<u32>) {
+    t.begin(at(name, addr))
+    t.text("compatible", compatible)
+    t.longs("reg", [addr, fc.layout.MMIO_LEN])
+    t.words("clocks", [CLOCK])
+    t.text("clock-names", "apb_pclk")
+    if gsi is .Some(n) { t.words("interrupts", [SPI, n, EDGE]) }
+}
+
+/// What the tree describes. `devices` counts the virtio-mmio devices; `last_bus` is there if they
+/// sit on PCI.
+pub struct Machine {
+    ram: Vec<fc.layout.Range>, mpidrs: Vec<u64>, caches: Vec<Cache> = [], gic: fc.gic.Gic, cmdline: str,
+    initrd: Option<fc.layout.Range> = .None, seed: Vec<u8> = [], devices: u64 = 0, last_bus: Option<u8> = .None,
+}
+
+pub fn build(m: Machine) -> Vec<u8> {
+    let t = Tree {}
+    let vcpus = m.mpidrs.len()
+    t.begin("")
+    t.text("compatible", "linux,dummy-virt")
+    t.words("#address-cells", [2])
+    t.words("#size-cells", [2])
+    t.words("interrupt-parent", [GIC])
+    t.cpus(m.mpidrs, m.caches)
+
+    let ram: Vec<u64> = []
+    for i in 0..m.ram.len() {
+        let skip = if i == 0 { fc.layout.ARM_SYSTEM_SIZE } else { 0 }
+        ram.push(m.ram[i].start + skip)
+        ram.push(m.ram[i].size.saturating_sub(skip))
+    }
+    t.begin("memory@ram")
+    t.text("device_type", "memory")
+    t.longs("reg", ram)
+    t.end()
+
+    t.begin("chosen")
+    t.text("bootargs", m.cmdline)
+    if m.initrd is .Some(r) {
+        t.longs("linux,initrd-start", [r.start])
+        t.longs("linux,initrd-end", [r.start + r.size])
+    }
+    t.put("rng-seed", m.seed)
+    t.end()
+
+    t.begin("intc")
+    t.text("compatible", if m.gic.v3 { "arm,gic-v3" } else { "arm,gic-400" })
+    t.flag("interrupt-controller")
+    t.words("#interrupt-cells", [3])
+    t.longs("reg", m.gic.windows(vcpus))
+    t.words("phandle", [GIC])
+    t.words("#address-cells", [2])
+    t.words("#size-cells", [2])
+    t.flag("ranges")
+    t.words("interrupts", [PPI, if m.gic.v3 { 9 } else { 8 }, LEVEL])
+    if m.gic.v3 {
+        t.begin("msic")
+        t.text("compatible", "arm,gic-v3-its")
+        t.flag("msi-controller")
+        t.words("phandle", [MSI])
+        t.longs("reg", m.gic.its_window(vcpus))
+        t.end()
+    }
+    t.end()
+
+    t.begin("timer")
+    t.text("compatible", "arm,armv8-timer")
+    t.flag("always-on")
+    t.words("interrupts", [PPI, 13, LEVEL, PPI, 14, LEVEL, PPI, 11, LEVEL, PPI, 10, LEVEL])
+    t.end()
+
+    t.begin("apb-pclk")
+    t.text("compatible", "fixed-clock")
+    t.words("#clock-cells", [0])
+    t.words("clock-frequency", [24000000])
+    t.text("clock-output-names", "clk24mhz")
+    t.words("phandle", [CLOCK])
+    t.end()
+
+    t.begin("psci")
+    t.text("compatible", "arm,psci-0.2")
+    t.text("method", "hvc")
+    t.end()
+
+    t.device("rtc", "arm,pl031\0arm,primecell", fc.layout.ARM_RTC, .None)
+    t.end()
+    if m.cmdline.contains("console=") {
+        t.device("uart", "ns16550a", fc.layout.ARM_UART, .Some(fc.layout.gsi_uart()))
+        t.end()
+    }
+    t.device("pl061", "arm,pl061\0arm,primecell", fc.layout.ARM_GPIO, .Some(fc.layout.gsi_button()))
+    t.words("#gpio-cells", [2])
+    t.flag("gpio-controller")
+    t.words("phandle", [GPIO])
+    t.end()
+    t.begin("gpio-keys")
+    t.text("compatible", "gpio-keys")
+    t.begin("poweroff")
+    t.text("label", "GPIO Key Poweroff")
+    t.words("linux,code", [KEY_POWER])
+    t.words("gpios", [GPIO, 0, 0])
+    t.end()
+    t.end()
+
+    for i in 0..m.devices {
+        let addr = fc.layout.devices_start() + i * fc.layout.MMIO_LEN
+        t.begin(at("virtio_mmio", addr))
+        t.flag("dma-coherent")
+        t.text("compatible", "virtio,mmio")
+        t.longs("reg", [addr, fc.layout.MMIO_LEN])
+        t.words("interrupts", [SPI, fc.layout.GSI_LEGACY_START + i.to_u32(), EDGE])
+        t.words("interrupt-parent", [GIC])
+        t.end()
+    }
+
+    t.begin("vmgenid")
+    t.text("compatible", "microsoft,vmgenid")
+    t.longs("reg", [fc.layout.vmgenid_addr(), 16])
+    t.words("interrupts", [SPI, fc.layout.gsi_vmgenid(), EDGE])
+    t.end()
+    t.begin(at("ptp", fc.layout.vmclock_addr()))
+    t.text("compatible", "amazon,vmclock")
+    t.longs("reg", [fc.layout.vmclock_addr(), 4096])
+    t.words("interrupts", [SPI, fc.layout.gsi_vmclock(), EDGE])
+    t.end()
+
+    if m.last_bus is .Some(bus) {
+        let start = fc.layout.mmconfig_start()
+        let low = fc.layout.devices_start().to_u32()
+        let high = (fc.layout.MMIO64_MEM_START >> 32).to_u32()
+        t.begin(at("pci", start))
+        t.text("compatible", "pci-host-ecam-generic")
+        t.text("device_type", "pci")
+        // Two windows, 32-bit and 64-bit prefetchable: kind, PCI address, CPU address, size.
+        t.words("ranges", [0x2000000, 0, low, 0, low, 0, start.to_u32() - low, 0x43000000, high, 0, high, 0, high, 0])
+        t.words("bus-range", [0, bus.to_u32()])
+        t.words("linux,pci-domain", [0])
+        t.words("#address-cells", [3])
+        t.words("#size-cells", [2])
+        t.longs("reg", [start, fc.layout.PCI_MMCONFIG_SIZE])
+        t.words("#interrupt-cells", [1])
+        t.flag("interrupt-map")
+        t.flag("interrupt-map-mask")
+        t.flag("dma-coherent")
+        t.words("msi-map", [0, MSI, 0, (bus.to_u32() + 1) * 256])
+        t.words("msi-parent", [MSI])
+        t.end()
+    }
+    t.end()
+    t.finish()
+}

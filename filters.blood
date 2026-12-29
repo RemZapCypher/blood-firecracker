@@ -3,7 +3,7 @@
 /// which also serve the guest's I/O here.
 namespace fc.filters
 
-pub const DEFAULT: str = r#"{
+const DEFAULT: str = r#"{
   "vmm": {
     "default_action": "trap", "filter_action": "allow", "filter": [
       {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 44672}], "comment": "KVM_RUN"},
@@ -199,3 +199,30 @@ pub const DEFAULT: str = r#"{
     ]
   }
 }"#
+
+/// What aarch64 has other calls for: it lacks these.
+const NOT_ON_ARM: [str; 3] = ["open", "poll", "unlink"]
+const ARM_VMM: str = """
+          {"syscall": "newfstatat"}, {"syscall": "unlinkat"},
+          {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 1107865243}], "comment": "KVM_SET_GUEST_DEBUG: for GDB"},
+          {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 1074835115}], "comment": "KVM_GET_ONE_REG: snapshots and GDB, with the next five"},
+          {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 1074835116}], "comment": "KVM_SET_ONE_REG"},
+          {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 3221794480}], "comment": "KVM_GET_REG_LIST"},
+          {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 2147790488}], "comment": "KVM_GET_MP_STATE"},
+          {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 1075359457}], "comment": "KVM_SET_DEVICE_ATTR"},
+          {"syscall": "ioctl", "args": [{"index": 1, "type": "dword", "op": "eq", "val": 1075359458}], "comment": "KVM_GET_DEVICE_ATTR"},
+"""
+
+/// The built-in filters for this CPU.
+pub fn built_in() -> str {
+    if !fc.arch.is_arm() { return DEFAULT.clone() }
+    let out = ""
+    for line in DEFAULT.split("\n") {
+        let missing = false
+        for name in NOT_ON_ARM { if line.contains("\"syscall\": \"$name\"") { missing = true } }
+        if !missing { out.push(line); out.push("\n") }
+        // The first list is that of the VMM's own threads.
+        if line.contains("\"filter\": [") && !out.contains("newfstatat") { out.push(ARM_VMM) }
+    }
+    out
+}

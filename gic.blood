@@ -1,0 +1,183 @@
+/// The aarch64 interrupt controller that KVM emulates: version 3 with its translation service for
+/// message-signalled interrupts, or version 2 on hosts without it. From `arch/aarch64/gic`.
+namespace fc.gic
+
+const CREATE_DEVICE: u64 = 0xc00caee0
+pub const SET_ATTR: u64 = 0x4018aee1
+const GET_ATTR: u64 = 0x4018aee2
+pub const HAS_ATTR: u64 = 0x4018aee3
+
+const TYPE_V2: u32 = 5
+const TYPE_V3: u32 = 7
+const TYPE_ITS: u32 = 8
+
+// Attribute groups of the devices.
+const ADDRESS: u32 = 0
+const DIST: u32 = 1
+const CPU: u32 = 2
+const LINES: u32 = 3
+const CONTROL: u32 = 4
+const REDIST: u32 = 5
+const CPU_SYSTEM: u32 = 6
+const ITS: u32 = 8
+// What CONTROL can do.
+const INIT: u64 = 0
+const ITS_SAVE: u64 = 1
+const ITS_RESTORE: u64 = 2
+const SAVE_PENDING: u64 = 3
+
+/// Descriptors of the KVM devices; there is no `its` on version 2.
+@derive(Copy)
+pub struct Gic { fd: i32 = -1, its: i32 = -1, v3: bool = true }
+
+const TOP: u64 = fc.layout.ARM_MMIO_START
+const REDIST_SIZE: u64 = 0x20000
+const ITS_SIZE: u64 = 0x20000
+
+/// The controller's two register windows, as start, size, start, size. They end where devices start.
+pub fn Gic.windows(g: Gic, vcpus: u64) -> [u64; 4] {
+    if g.v3 { [TOP - 0x10000, 0x10000, TOP - 0x10000 - vcpus * REDIST_SIZE, vcpus * REDIST_SIZE] } else { [TOP - 0x1000, 0x1000, TOP - 0x3000, 0x2000] }
+}
+
+/// The translation service's window, as start and size.
+pub fn Gic.its_window(g: Gic, vcpus: u64) -> [u64; 2] { [g.windows(vcpus)[2] - ITS_SIZE, ITS_SIZE] }
+
+/// Reads or writes a device attribute through a value at 64 in `b`: struct kvm_device_attr.
+pub fn attr(fd: i32, req: u64, group: u32, what: u64, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.put32(0, 0)
+    b.put32(4, group)
+    b.put64(8, what)
+    b.put64(16, b.addr + 64)
+    let _ = fc.sys.ioctl(fd, req, b.addr, "cannot ${if req == GET_ATTR { "read" } else { "set" }} KVM device attribute $what of group $group")?
+}
+
+fn set(fd: i32, group: u32, what: u64, v: u64, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.put64(64, v)
+    attr(fd, SET_ATTR, group, what, b)?
+}
+
+fn new_device(vm: i32, kind: u32, b: fc.sys.Raw) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    b.put32(0, kind)
+    b.put64(4, 0)
+    let _ = fc.sys.ioctl(vm, CREATE_DEVICE, b.addr, "cannot create KVM device type $kind")?
+    b.get32(4).to_i32()
+}
+
+/// Gives VM `vm`, whose vCPUs exist, the best controller the host has.
+pub fn create(vm: i32, vcpus: u64) -> Gic needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let b = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(b.addr, b.len) ?? -1 }
+    let fd = try { new_device(vm, TYPE_V3, b)? } catch { fc.sys.Error { .. } => -1 }
+    let g = Gic { fd, v3: fd >= 0 }
+    if !g.v3 { g.fd = new_device(vm, TYPE_V2, b)? }
+    let w = g.windows(vcpus)
+    // Version 3 counts its distributor and redistributors from 2, version 2 its windows from 0.
+    let first: u64 = if g.v3 { 2 } else { 0 }
+    set(g.fd, ADDRESS, first, w[0], b)?
+    set(g.fd, ADDRESS, first + 1, w[2], b)?
+    if g.v3 {
+        g.its = new_device(vm, TYPE_ITS, b)?
+        set(g.its, ADDRESS, 4, g.its_window(vcpus)[0], b)?
+        set(g.its, CONTROL, INIT, 0, b)?
+    }
+    set(g.fd, LINES, 0, (fc.layout.ARM_GSI_COUNT + 32).to_u64(), b)?
+    set(g.fd, CONTROL, INIT, 0, b)?
+    g
+}
+
+// --- State ---
+
+// Registers as (offset, bytes), in the order they are restored: what clears goes before what sets.
+
+/// The distributor's, with one entry per interrupt line: (offset, bits per line).
+const SHARED: [(u64, u64); 9] = [(0x180, 1), (0x100, 1), (0x80, 1), (0xc00, 2), (0x280, 1), (0x200, 1), (0x380, 1), (0x300, 1), (0x400, 8)]
+/// Which vCPUs a line of version 2 goes to.
+const TARGETS: (u64, u64) = (0x800, 8)
+const ROUTES: (u64, u64) = (0x6000, 64)
+const REDIST_REGS: [(u64, u64); 14] = [
+    (0x10, 4), (0x14, 4), (0x70, 8), (0x78, 8), (0x0, 4),
+    (0x10080, 4), (0x10180, 4), (0x10100, 4), (0x10c00, 8), (0x10280, 4), (0x10200, 4), (0x10380, 4), (0x10300, 4), (0x10400, 32),
+]
+const CPU_REGS: [u64; 8] = [0x0, 0x4, 0x8, 0x1c, 0xd0, 0xd4, 0xd8, 0xdc]
+const ICC_CTLR: u64 = 0xc664
+/// ICC_SRE, CTLR, IGRPEN0, IGRPEN1, PMR, BPR0 and BPR1, packed as op0 to op2 of a system register.
+const ICC_REGS: [u64; 7] = [0xc665, ICC_CTLR, 0xc666, 0xc667, 0xc230, 0xc643, 0xc663]
+/// ICC_AP0R0 and ICC_AP1R0; three more follow each.
+const ICC_ACTIVE: [u64; 2] = [0xc644, 0xc648]
+// GITS_CTLR, then what must be in place before it.
+const ITS_CTLR: u64 = 0
+const ITS_REGS: [u64; 12] = [0x4, 0x80, 0x90, 0x88, 0x100, 0x108, 0x110, 0x118, 0x120, 0x128, 0x130, 0x138]
+
+/// The distributor's registers, in units of 4 bytes.
+fn Gic.shared(g: Gic) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let list: Vec<(u64, u64)> = []
+    if g.v3 { out.push(0x10) }
+    for r in SHARED { list.push(r) }
+    list.push(if g.v3 { ROUTES } else { TARGETS })
+    for (offset, bits) in list {
+        // Lines below 32 belong to one vCPU each.
+        let from = offset + 32 * bits / 8
+        for i in 0..fc.layout.ARM_GSI_COUNT.to_u64() * bits / 32 { out.push(from + i * 4) }
+    }
+    out
+}
+
+/// A vCPU's registers in the controller, as (group, offset). How many there are depends on how many
+/// priority bits the host has.
+fn Gic.private(g: Gic, who: u64, b: fc.sys.Raw) -> Vec<(u32, u64)> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let out: Vec<(u32, u64)> = []
+    if !g.v3 {
+        // Each vCPU has its own copy of the distributor's registers for lines below 32. Firecracker
+        // leaves them out, but without them no vCPU gets timer interrupts after a restore.
+        for (offset, bits) in SHARED { for i in 0..bits { out.push((DIST, offset + i * 4)) } }
+        for i in 0..8 { out.push((DIST, 0xf10 + i * 4)) }
+        for r in CPU_REGS { out.push((CPU, r)) }
+        return out
+    }
+    for (offset, bytes) in REDIST_REGS { for i in 0..bytes / 4 { out.push((REDIST, offset + i * 4)) } }
+    for r in ICC_REGS { out.push((CPU_SYSTEM, r)) }
+    attr(g.fd, GET_ATTR, CPU_SYSTEM, who | ICC_CTLR, b)?
+    let bits = ((b.get64(64) >> 8) & 7) + 1
+    let count: u64 = if bits == 7 { 4 } else if bits == 6 { 2 } else { 1 }
+    for first in ICC_ACTIVE { for i in 0..count { out.push((CPU_SYSTEM, first + i)) } }
+    out
+}
+
+/// A vCPU's place in an attribute, from its MPIDR.
+fn Gic.name(g: Gic, index: u64, mpidr: u64) -> u64 { if g.v3 { (((mpidr >> 8) & 0xff000000) | (mpidr & 0xffffff)) << 32 } else { index << 32 } }
+
+/// Saves the controller. Part of its state goes to guest memory, so that must be saved later.
+pub fn Gic.save(g: Gic, mpidrs: Vec<u64>, mut out: Vec<u8>, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    fc.state.put_flag(mut out, g.v3)
+    if g.v3 {
+        set(g.fd, CONTROL, SAVE_PENDING, 0, b)?
+        set(g.its, CONTROL, ITS_SAVE, 0, b)?
+    }
+    for at in g.shared() { b.put64(64, 0); attr(g.fd, GET_ATTR, DIST, at, b)?; out.push_u32_le(b.get32(64)) }
+    for i in 0..mpidrs.len() {
+        let who = g.name(i, mpidrs[i])
+        let list = g.private(who, b)?
+        out.push_u32_le(list.len().to_u32())
+        for (group, at) in list { b.put64(64, 0); attr(g.fd, GET_ATTR, group, who | at, b)?; out.push_u64_le(b.get64(64)) }
+    }
+    if !g.v3 { return }
+    for at in ITS_REGS { attr(g.its, GET_ATTR, ITS, at, b)?; out.push_u64_le(b.get64(64)) }
+    attr(g.its, GET_ATTR, ITS, ITS_CTLR, b)?
+    out.push_u64_le(b.get64(64))
+}
+
+pub fn Gic.restore(g: Gic, mpidrs: Vec<u64>, mut r: fc.state.Reader, b: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if r.flag()? != g.v3 { fail fc.sys.Error { what: "this host has another interrupt controller than the snapshot's" } }
+    for at in g.shared() { set(g.fd, DIST, at, r.u32()?.to_u64(), b)? }
+    for i in 0..mpidrs.len() {
+        let who = g.name(i, mpidrs[i])
+        let list = g.private(who, b)?
+        if r.u32()?.to_u64() != list.len() { fail fc.sys.Error { what: "this host's interrupt controller has other registers than the snapshot's" } }
+        for (group, at) in list { set(g.fd, group, who | at, r.u64()?, b)? }
+    }
+    if !g.v3 { return }
+    for at in ITS_REGS { set(g.its, ITS, at, r.u64()?, b)? }
+    set(g.its, CONTROL, ITS_RESTORE, 0, b)?
+    set(g.its, ITS, ITS_CTLR, r.u64()?, b)?
+}

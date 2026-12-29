@@ -13,7 +13,7 @@ pub fn memory_map(ram: Vec<fc.layout.Range>) -> Vec<MapEntry> {
     let out: Vec<MapEntry> = [
         MapEntry { start: 0, size: fc.layout.SYSTEM_MEM_START, kind: RAM },
         MapEntry { start: fc.layout.SYSTEM_MEM_START, size: fc.layout.SYSTEM_MEM_SIZE, kind: RESERVED },
-        MapEntry { start: fc.layout.PCI_MMCONFIG_START, size: fc.layout.PCI_MMCONFIG_SIZE, kind: RESERVED },
+        MapEntry { start: fc.layout.mmconfig_start(), size: fc.layout.PCI_MMCONFIG_SIZE, kind: RESERVED },
     ]
     for r in ram {
         let start = std.num.max(r.start, fc.layout.HIMEM_START)

@@ -49,7 +49,7 @@ pub fn open(path: str) -> Vec<Extent> needs { fc.sys.Sys, std.Unsafe } fails { f
         if kind == "NOACCESS" { out.push(Extent { sectors: n, source: .Nothing }); continue }
         if file.contains("/") || file == "" || file == "." || file == ".." { fail bad("extent $file must be in the directory of the descriptor") }
         // O_NOFOLLOW and O_NONBLOCK: a FIFO without a writer must not hold us up.
-        let fd = fc.sys.open("$dir$file", fc.sys.O_RDONLY | 0x20800)?
+        let fd = fc.sys.open("$dir$file", fc.sys.O_RDONLY | 0x800 | fc.sys.no_follow())?
         let one = fc.sys.alloc(4096)?
         defer { let _ = fc.sys.Sys.munmap(one.addr, one.len) ?? -1 }
         if (fc.sys.Sys.pread(fd, one.addr, 1, 0) ?? -1) != 1 { fail bad("extent $file is empty or not a regular file") }

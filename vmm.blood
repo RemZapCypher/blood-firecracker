@@ -13,6 +13,8 @@ pub struct Slot { kind: Kind, index: u64 }
 /// Every device, behind one lock.
 pub struct Devices {
     uart: fc.serial.Uart, keyboard: fc.serial.Keyboard,
+    /// These are on aarch64 what the keyboard controller is on x86_64.
+    rtc: fc.legacy.Rtc = fc.legacy.Rtc {}, gpio: fc.legacy.Gpio = fc.legacy.Gpio {},
     slots: Vec<Slot>,
     blocks: Vec<fc.block.Block>, nets: Vec<fc.net.Net>, balloons: Vec<fc.misc.Balloon>,
     vsocks: Vec<fc.vsock.Vsock>, rngs: Vec<fc.misc.Rng>,
@@ -56,6 +58,7 @@ pub struct Vm {
     pci: bool = false,
     /// The socket a debugger may connect to, or -1.
     gdb: i32 = -1,
+    machine: fc.arm.Machine = fc.arm.Machine {},
     log: fc.log.Log = fc.log.Log {}, boot_timer: Option<(u64, u64)> = .None,
 }
 
@@ -64,13 +67,16 @@ pub fn setup_vm(kvm: i32, caps: Vec<(u32, bool)>) -> i32 needs { fc.sys.Sys, std
     let version = fc.sys.ioctl(kvm, fc.kvm.GET_API_VERSION, 0, "cannot read the KVM version")?
     if version != fc.kvm.API_VERSION { fail fc.sys.Error { what: "unsupported KVM API version $version" } }
     let required: Vec<u64> = []
-    for cap in fc.kvm.REQUIRED_CAPS { if !caps.contains((cap.to_u32(), false)) { required.push(cap) } }
+    let always: Vec<u64> = []
+    if fc.arch.is_arm() { for cap in fc.arm.REQUIRED_CAPS { always.push(cap) } } else { for cap in fc.kvm.REQUIRED_CAPS { always.push(cap) } }
+    for cap in always { if !caps.contains((cap.to_u32(), false)) { required.push(cap) } }
     for (cap, wanted) in caps { if wanted { required.push(cap.to_u64()) } }
     for cap in required {
         if fc.sys.ioctl(kvm, fc.kvm.CHECK_EXTENSION, cap, "cannot query KVM")? == 0 {
             fail fc.sys.Error { what: "KVM lacks required capability $cap" }
         }
     }
+    if fc.arch.is_arm() { return fc.arm.setup_vm(kvm)? }
     let vm = fc.sys.ioctl(kvm, fc.kvm.CREATE_VM, 0, "cannot create the VM")?
     // Hide the PMU where KVM allows it, and deliver exceptions with their payload.
     if fc.sys.ioctl(vm, fc.kvm.CHECK_EXTENSION, fc.kvm.CAP_PMU_CAPABILITY, "cannot query KVM")? & 1 != 0 {
@@ -257,6 +263,15 @@ pub fn Devices.released(d: Devices) -> Vec<(str, str)> {
 /// loaded, if there is one: its boot protocol sets some registers.
 pub fn sample(c: fc.config.Config) -> (i32, i32) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
     let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
+    if fc.arch.is_arm() {
+        let template = c.arm_template()?
+        let vm = setup_vm(kvm, template.caps)?
+        let vcpus = new_vcpus(kvm, vm, 1)?
+        // KVM wants memory behind the page it reports stolen time in.
+        fc.mem.set_slot(vm, 0, 0, fc.layout.ARM_STEAL_TIME, fc.sys.alloc(4096)?.addr, 4096)?
+        let _ = fc.arm.start(vm, vcpus, template, 0, 0)?
+        return (kvm, vcpus[0].fd)
+    }
     let offered = fc.cpuid.supported(kvm)?
     let template = c.template(offered)?
     let cpuid = fc.cpuid.templated(offered, template)?
@@ -276,8 +291,9 @@ pub fn sample(c: fc.config.Config) -> (i32, i32) needs { fc.sys.Sys, fc.kvm.Kvm,
 pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
     if c.kernel == "" { fail fc.sys.Error { what: "Cannot start microvm without kernel configuration." } }
     let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
-    let offered = fc.cpuid.supported(kvm)?
-    let template = c.template(offered)?
+    let arm = fc.arch.is_arm()
+    let offered: Vec<fc.cpuid.Leaf> = if arm { [] } else { fc.cpuid.supported(kvm)? }
+    let template = if arm { c.arm_template()? } else { c.template(offered)? }
     let cpuid = fc.cpuid.templated(offered, template)?
     let vm = setup_vm(kvm, template.caps)?
     let m = fc.mem.GuestMemory.allocate(c.memory_ranges(), c.hot_slot(), c.track_dirty, c.huge_pages, c.mem_backend is .Some(_) || c.has_vhost())?
@@ -286,30 +302,54 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
     let kernel = fc.loader.load(m, c.kernel)?
     let initrd: Option<fc.layout.Range> = .None
     if c.initrd is .Some(path) { initrd = .Some(fc.loader.load_initrd(m, path)?) }
+    let vcpus = new_vcpus(kvm, vm, c.vcpus)?
+    // The interrupt controller comes with the vCPUs on aarch64, and a device may want it.
+    let machine = if arm { fc.arm.start(vm, vcpus, template, kernel.entry.addr, fc.loader.fdt_address(m))? } else { fc.arm.Machine {} }
     let devices = new_devices(c, vm)?
     let slots: Vec<fc.tables.MmioSlot> = []
     if c.pci && devices.slots.len() + c.ports > fc.pci.MAX_ON_ROOT { fail fc.sys.Error { what: "too many devices: ${fc.pci.MAX_ON_ROOT} fit on the PCI root bus, hot-plug ports included" } }
     let last_bus: Option<u8> = if devices.roots.len() > 0 { .Some(devices.roots[0].last_bus()) } else { .None }
     for i in 0..(if c.pci { 0 } else { devices.slots.len() }) {
         slots.push(fc.tables.MmioSlot {
-            addr: fc.layout.MMIO_DEVICES_START + i * fc.layout.MMIO_LEN, gsi: fc.layout.GSI_LEGACY_START + i.to_u32(),
+            addr: fc.layout.devices_start() + i * fc.layout.MMIO_LEN, gsi: fc.layout.GSI_LEGACY_START + i.to_u32(),
         })
     }
-    fc.boot.write(m, kernel, fc.boot.memory_map(fc.layout.memory_regions(c.mem_mib << 20)), c.cmdline(devices.vhosts.len() > 0 && devices.slots[0].kind == .Vhost && devices.vhosts[0].is_read_only()), initrd)?
-    try { fc.tables.write(m, c.vcpus.to_u8(), slots, last_bus)? } catch {
-        fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small for the firmware tables" },
+    let ram = fc.layout.memory_regions(c.mem_mib << 20)
+    let cmdline = c.cmdline(devices.vhosts.len() > 0 && devices.slots[0].kind == .Vhost && devices.vhosts[0].is_read_only())
+    if arm {
+        write_device_tree(m, machine.gic, vcpus, fc.fdt.Machine { ram, mpidrs: [], gic: machine.gic, cmdline, initrd, devices: slots.len(), last_bus })?
+    } else {
+        fc.boot.write(m, kernel, fc.boot.memory_map(ram), cmdline, initrd)?
+        try { fc.tables.write(m, c.vcpus.to_u8(), slots, last_bus)? } catch {
+            fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small for the firmware tables" },
+        }
+        for v in vcpus { fc.cpu.set_cpuid(v.fd, fc.cpuid.normalize(cpuid, v.index, c.vcpus.to_u32(), c.smt))? }
+        let msrs = fc.cpu.templated_msrs(vcpus[0].fd, template)?
+        for v in vcpus { fc.cpu.configure(v.fd, kernel.entry, msrs)? }
     }
-
-    let vcpus = new_vcpus(kvm, vm, c.vcpus)?
-    for v in vcpus { fc.cpu.set_cpuid(v.fd, fc.cpuid.normalize(cpuid, v.index, c.vcpus.to_u32(), c.smt))? }
-    let msrs = fc.cpu.templated_msrs(vcpus[0].fd, template)?
-    for v in vcpus { fc.cpu.configure(v.fd, kernel.entry, msrs)? }
     start_generation(m)?
     if c.mem_backend is .Some((_, path)) { m.hand_over(path, [])? }
     let gdb: i32 = if c.gdb is .Some(path) { fc.sys.unix_listen(path)? } else { -1 }
     let out = assemble(kvm, vm, move m, move vcpus, move devices, gdb >= 0)?
     out.gdb = gdb
+    out.machine = move machine
     out
+}
+
+/// Completes `t` with what the vCPUs and the host say, and puts the tree at the end of low memory.
+fn write_device_tree(m: fc.mem.GuestMemory, gic: fc.gic.Gic, vcpus: Vec<Vcpu>, move t: fc.fdt.Machine) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if t.last_bus is .Some(_) { if !gic.v3 { fail fc.sys.Error { what: "PCI needs a host with a GICv3 interrupt controller" } } }
+    if t.cmdline.len() >= fc.layout.CMDLINE_MAX_SIZE { fail fc.sys.Error { what: "kernel command line is too long" } }
+    t.caches = fc.fdt.host_caches()?
+    fc.arm.describe_caches(vcpus, t.caches)?
+    t.mpidrs = fc.arm.mpidrs(vcpus)?
+    let seed = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(seed.addr, seed.len) ?? -1 }
+    if (fc.sys.Sys.getrandom(seed.addr, 64, 0) ?? 0) != 64 { fail fc.sys.Error { what: "cannot make a random seed for the guest" } }
+    t.seed = seed.sub(0, 64).to_vec()
+    let tree = fc.fdt.build(t)
+    if tree.len() > fc.layout.ARM_FDT_MAX_SIZE { fail fc.sys.Error { what: "the device tree is too large" } }
+    try { m.write(fc.loader.fdt_address(m), tree)? } catch { fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small to boot" } }
 }
 
 pub fn new_vcpus(kvm: i32, vm: i32, count: u64) -> Vec<Vcpu> needs { fc.sys.Sys } fails { fc.sys.Error } {
@@ -339,7 +379,7 @@ pub fn assemble(kvm: i32, fd: i32, move mem: fc.mem.GuestMemory, move vcpus: Vec
 
 /// Writes a fresh random generation ID.
 fn write_generation_id(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error, fc.mem.BadAddress } {
-    let id = m.window(fc.layout.VMGENID_ADDR, 16)?
+    let id = m.window(fc.layout.vmgenid_addr(), 16)?
     if (fc.sys.Sys.getrandom(id.addr, 16, 0) ?? 0) != 16 { fail fc.sys.Error { what: "cannot make a VM generation ID" } }
 }
 
@@ -347,7 +387,7 @@ fn write_generation_id(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } f
 fn start_generation(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     try {
         write_generation_id(m)?
-        let c = m.window(fc.layout.VMCLOCK_ADDR, 4096)?
+        let c = m.window(fc.layout.vmclock_addr(), 4096)?
         c.put32(0, 0x4b4c4356)
         c.put32(4, 4096)
         c.put16(8, 1)
@@ -360,7 +400,7 @@ fn start_generation(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fail
 pub fn renew_generation(m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     try {
         write_generation_id(m)?
-        let c = m.window(fc.layout.VMCLOCK_ADDR, 4096)?
+        let c = m.window(fc.layout.vmclock_addr(), 4096)?
         c.put32(12, c.get32(12) | 1)
         std.sync.fence(.SeqCst)
         c.put64(16, c.get64(16).wrapping_add(1))
@@ -525,9 +565,9 @@ fn Devices.bar_write(mut d: Devices, n: u64, m: fc.mem.GuestMemory, offset: u64,
 
 /// Handles an access to the PCI memory window or to configuration space; a read answers with the value.
 fn Devices.pci_access(mut d: Devices, m: fc.mem.GuestMemory, addr: u64, size: u64, write: Option<u64>) -> u64 needs { fc.sys.Sys, std.Unsafe } {
-    if addr >= fc.layout.PCI_MMCONFIG_START {
-        if addr >= fc.layout.PCI_MMCONFIG_START + fc.layout.PCI_MMCONFIG_SIZE { return 0 }
-        let at = addr - fc.layout.PCI_MMCONFIG_START
+    if addr >= fc.layout.mmconfig_start() {
+        if addr >= fc.layout.mmconfig_start() + fc.layout.PCI_MMCONFIG_SIZE { return 0 }
+        let at = addr - fc.layout.mmconfig_start()
         let (bdf, reg, offset) = (at >> 12, (at & 0xfff) / 4, at % 4)
         if write is .Some(v) { d.config_write(m, bdf, reg, offset, size, v); return 0 }
         return d.config_read(bdf, reg).to_u64() >> (offset * 8)
@@ -589,11 +629,12 @@ pub fn Vm.pause(vm: Vm) needs { fc.sys.Sys } {
         for i in 0..vm.gate.tids.len() {
             let tid = vm.gate.tids[i].load(.SeqCst)
             // tgkill, which musl does not wrap.
-            if tid != 0 { let _ = fc.sys.Sys.syscall(234, fc.sys.Sys.getpid().to_u64(), tid.to_u64(), KICK.to_u64(), 0, 0) ?? -1 }
+            if tid != 0 { let _ = fc.sys.Sys.syscall(fc.arch.pick(234, 131), fc.sys.Sys.getpid().to_u64(), tid.to_u64(), KICK.to_u64(), 0, 0) ?? -1 }
         }
         let _ = fc.sys.Sys.usleep(500)
     }
     // Keeps the guest's watchdogs quiet about the time it is about to lose.
+    if fc.arch.is_arm() { return }
     for v in vm.vcpus { let _ = fc.sys.Sys.ioctl(v.fd, fc.kvm.KVMCLOCK_CTRL, 0) ?? -1 }
 }
 
@@ -658,7 +699,7 @@ pub fn Vm.run_vcpu(vm: Vm, v: Vcpu) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
             fc.kvm.EXIT_INTR => {},
             fc.kvm.EXIT_DEBUG => {
                 // Only a debugger turns these on. It looks at the vCPU while every one waits here.
-                vm.gate.hits[v.index.to_u64()].store(if v.run.get32(32) == 1 { 2 } else { 1 }, .SeqCst)
+                vm.gate.hits[v.index.to_u64()].store(if (if fc.arch.is_arm() { v.run.get32(32) >> 26 != 0x3c } else { v.run.get32(32) == 1 }) { 2 } else { 1 }, .SeqCst)
                 vm.gate.paused.store(true, .SeqCst)
                 fc.sys.signal_event(vm.wake)
                 vm.gate.wait(v.index.to_u64())
@@ -701,7 +742,7 @@ fn port_is_ours(port: u64) -> bool { (port >= 0x3f8 && port < 0x400) || port == 
 fn Vm.port_read(vm: Vm, port: u64) -> u8 needs { fc.kvm.Kvm } {
     if port >= 0x3f8 { return vm.devices.with { mut d => d.counts.add(fc.metrics.UART_READ_COUNT, 1); d.uart.read(port - 0x3f8) } }
     let (value, effect) = vm.devices.with { mut d => d.keyboard.read(port - 0x60) }
-    if effect == .Interrupt { fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD) }
+    if effect == .Interrupt { fc.kvm.pulse(vm.fd, fc.layout.gsi_button()) }
     value
 }
 
@@ -718,12 +759,12 @@ fn Vm.port_write(vm: Vm, port: u64, v: u8) needs { fc.sys.Sys, fc.kvm.Kvm, std.U
             if e.out is .Some(b) { d.emit(b) }
             e
         }
-        if e.irq { fc.kvm.pulse(vm.fd, fc.layout.GSI_COM1) }
+        if e.irq { fc.kvm.pulse(vm.fd, fc.layout.gsi_uart()) }
     } else if port == 0x60 || port == 0x64 {
         let effect = vm.devices.with { mut d => d.keyboard.write(port - 0x60, v) }
         match effect {
             .Reset => vm.end(0, ""),
-            .Interrupt => fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD),
+            .Interrupt => fc.kvm.pulse(vm.fd, fc.layout.gsi_button()),
             .Nothing => {},
         }
     }
@@ -737,14 +778,34 @@ fn Vm.boot_done(vm: Vm) needs { fc.sys.Sys, std.Unsafe } {
     let _ = vm.log.say(fc.log.INFO, "fc.vmm", "Guest-boot-time = $us us ${us / 1000} ms, $used CPU us ${used / 1000} CPU ms")
 }
 
+/// An access to one of the devices every aarch64 machine has.
+fn Vm.board_mmio(vm: Vm, run: fc.sys.Raw, addr: u64, size: u64, is_write: bool, v: u64) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
+    let offset = addr % fc.layout.MMIO_LEN
+    if addr >= fc.layout.ARM_GPIO {
+        // Bytes or whole registers only.
+        if size != 1 && (size != 4 || offset % 4 != 0) { return }
+        let (got, irq) = vm.devices.with { mut d => if is_write { (0u8, d.gpio.write(offset, v.to_u8())) } else { d.gpio.read(offset) } }
+        if !is_write { run.put64(40, got.to_u64()) }
+        if irq { fc.kvm.pulse(vm.fd, fc.layout.gsi_button()) }
+    } else if addr >= fc.layout.ARM_UART {
+        if size != 1 || offset > 7 { return }
+        if is_write { vm.port_write(0x3f8 + offset, v.to_u8()) } else { run.put64(40, vm.port_read(0x3f8 + offset).to_u64()) }
+    } else if size == 4 {
+        let now = (fc.sys.clock_us(0) / 1000000).to_u32()
+        let got = vm.devices.with { mut d => if is_write { d.rtc.write(offset, v.to_u32(), now); 0 } else { d.rtc.read(offset, now) } }
+        if !is_write { run.put64(40, got.to_u64()) }
+    }
+}
+
 fn Vm.mmio(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
     let addr = run.get64(32)
     let size = std.num.min(run.get32(48).to_u64(), 8)
     let is_write = run.get8(52) != 0
     let v = run.get64(40)
     if !is_write { run.put64(40, 0) }
-    if addr < fc.layout.MMIO_DEVICES_START {
-        if addr == fc.layout.MMIO32_MEM_START && is_write && size == 1 && v & 0xff == 123 { vm.boot_done() }
+    if addr < fc.layout.devices_start() {
+        if fc.arch.is_arm() && addr >= fc.layout.ARM_RTC { vm.board_mmio(run, addr, size, is_write, v); return }
+        if addr == fc.layout.boot_timer() && is_write && size == 1 && v & 0xff == 123 { vm.boot_done() }
         return
     }
     if vm.pci {
@@ -752,7 +813,7 @@ fn Vm.mmio(vm: Vm, run: fc.sys.Raw) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
         if !is_write { run.put64(40, got) }
         return
     }
-    let slot = (addr - fc.layout.MMIO_DEVICES_START) / fc.layout.MMIO_LEN
+    let slot = (addr - fc.layout.devices_start()) / fc.layout.MMIO_LEN
     let offset = addr % fc.layout.MMIO_LEN
     if !is_write {
         run.put64(40, vm.devices.with { mut d => if slot < d.slots.len() { d.read(d.slots[slot], offset, size) } else { 0 } })
@@ -903,7 +964,7 @@ pub fn Devices.settle(mut d: Devices, m: fc.mem.GuestMemory) -> Vec<u64> needs {
 
 pub fn Devices.save(d: Devices, mut out: Vec<u8>) {
     d.uart.save(mut out)
-    d.keyboard.save(mut out)
+    if fc.arch.is_arm() { fc.legacy.save(d.rtc, d.gpio, mut out) } else { d.keyboard.save(mut out) }
     for b in d.blocks { b.t.save(mut out); b.limiter.save(mut out) }
     for n in d.nets { n.t.save(mut out); n.rx_limiter.save(mut out); n.tx_limiter.save(mut out) }
     for b in d.balloons { b.save(mut out) }
@@ -926,7 +987,11 @@ pub fn Devices.save(d: Devices, mut out: Vec<u8>) {
 /// Restores freshly opened devices to where `save` found them.
 pub fn Devices.restore(mut d: Devices, mut r: fc.state.Reader, m: fc.mem.GuestMemory) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     d.uart.restore(mut r)?
-    d.keyboard.restore(mut r)?
+    if fc.arch.is_arm() {
+        let (rtc, gpio) = fc.legacy.restore(mut r)?
+        d.rtc = move rtc
+        d.gpio = move gpio
+    } else { d.keyboard.restore(mut r)? }
     for i in 0..d.blocks.len() {
         // The file may have been replaced by one of another size.
         let size = d.blocks[i].t.config[0..8].to_vec()
@@ -976,7 +1041,7 @@ pub fn Vm.kick(vm: Vm) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } {
         out
     }
     for i in pending { vm.interrupt(i) }
-    fc.kvm.pulse(vm.fd, fc.layout.GSI_VMGENID)
-    fc.kvm.pulse(vm.fd, fc.layout.GSI_VMCLOCK)
+    fc.kvm.pulse(vm.fd, fc.layout.gsi_vmgenid())
+    fc.kvm.pulse(vm.fd, fc.layout.gsi_vmclock())
     fc.sys.signal_event(vm.wake)
 }

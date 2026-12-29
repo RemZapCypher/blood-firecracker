@@ -85,7 +85,7 @@ pub struct MemoryRegion { slot: u32, flags: u32 = 0, gpa: u64, size: u64, host: 
 @repr(C) @derive(Copy)
 pub struct IrqLevel { irq: u32, level: u32 }
 
-/// `struct kvm_msi`, 32 bytes.
+/// `struct kvm_msi`, 32 bytes. `devid` counts if bit 0 of `flags` is set.
 @repr(C) @derive(Copy)
 pub struct Msi { lo: u32, hi: u32, data: u32, flags: u32 = 0, devid: u32 = 0, p0: u32 = 0, p1: u32 = 0, p2: u32 = 0 }
 
@@ -100,14 +100,16 @@ pub shareable extern service Kvm {
 
 /// Raises and drops `gsi`: the edge an irqfd write delivers.
 pub fn pulse(vm: i32, gsi: u32) needs { Kvm } {
+    // On aarch64 a line's number says that it is shared by the vCPUs; the first 32 are not.
+    let irq = fc.arch.pick(gsi, 0x1000020 + gsi)
     for level in 0..2 {
-        let line = IrqLevel { irq: gsi, level: 1 - level.to_u32() }
+        let line = IrqLevel { irq, level: 1 - level.to_u32() }
         let _ = Kvm.irq_line(vm, IRQ_LINE, mut line) ?? -1
     }
 }
 
 /// Delivers a message-signalled interrupt.
 pub fn message(vm: i32, m: fc.pci.Message) needs { Kvm } {
-    let v = Msi { lo: m.addr.to_u32(), hi: (m.addr >> 32).to_u32(), data: m.data }
+    let v = Msi { lo: m.addr.to_u32(), hi: (m.addr >> 32).to_u32(), data: m.data, flags: fc.arch.pick(0, 1), devid: fc.arch.pick(0, m.device) }
     let _ = Kvm.signal_msi(vm, SIGNAL_MSI, mut v) ?? -1
 }

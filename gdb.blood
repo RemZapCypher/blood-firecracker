@@ -15,7 +15,7 @@ const INJECT_BREAKPOINT: u32 = 0x80000
 /// Exact breakpoints, and the bit that is always 1.
 const DR7: u64 = 0x600
 const MAX_HARDWARE: u64 = 4
-const INT3: u8 = 0xcc
+const INT3: u32 = 0xcc
 const PAGE: u64 = 4096
 const MAX_PACKET: u64 = 16384
 
@@ -36,9 +36,12 @@ pub struct Server {
     current: u64 = 0,
     running: bool = false,
     hardware: Vec<u64> = [],
-    /// The guest physical address of each software breakpoint, and the byte it replaced.
-    software: Vec<(u64, u8)> = [],
+    /// The guest physical address of each software breakpoint, and the instruction, or on x86_64 the
+    /// byte, that it replaced.
+    software: Vec<(u64, u32)> = [],
     stepping: Vec<bool> = [],
+    /// On aarch64, how a vCPU held off interrupts before a step, during which it holds off them all.
+    held_off: Vec<Option<u64>> = [],
 }
 
 @derive(Copy, Eq, Show)
@@ -46,7 +49,7 @@ pub enum Action { Hold, Continue, Step }
 
 /// A server for whoever connects to `listener`; -1 is for none.
 pub fn new(listener: i32, vcpus: u64) -> Server needs { fc.sys.Sys } fails { fc.sys.Error } {
-    Server { listener, scratch: fc.sys.alloc(MAX_PACKET)?, stepping: Vec.filled(vcpus, false) }
+    Server { listener, scratch: fc.sys.alloc(MAX_PACKET)?, stepping: Vec.filled(vcpus, false), held_off: Vec.filled(vcpus, Option.None) }
 }
 
 fn hex(mut out: Vec<u8>, b: u8) {
@@ -137,6 +140,7 @@ fn Server.say(s: Server, body: str) needs { fc.sys.Sys } { s.send(std.bytes.of_s
 
 /// The guest physical address behind a virtual one, as vCPU `cpu` sees it now.
 fn Server.physical(s: Server, vm: fc.vmm.Vm, cpu: u64, gva: u64) -> Option<u64> needs { fc.sys.Sys, std.Unsafe } {
+    if fc.arch.is_arm() { return try { fc.gdb_arm.translate(vm.mem, vm.vcpus[cpu].fd, gva, s.scratch.sub(0, 1024))? } catch { fc.sys.Error { .. } => .None } }
     let b = s.scratch.sub(0, 24)
     b.put64(0, gva)
     for i in 1..3 { b.put64(i * 8, 0) }
@@ -167,13 +171,17 @@ fn Server.regs(s: Server, vm: fc.vmm.Vm, cpu: u64) -> fc.sys.Raw needs { fc.sys.
 
 /// The registers in GDB's order: the general ones, rip, eflags, and the segment selectors.
 fn Server.read_registers(s: Server, vm: fc.vmm.Vm) -> Vec<u8> needs { fc.sys.Sys, std.Unsafe } {
-    let r = s.regs(vm, s.current)
     let raw: Vec<u8> = []
-    for i in ORDER { raw.push_u64_le(r.get64(i * 8)) }
-    raw.push_u32_le(r.get32(136))
-    let segments = s.scratch.sub(2048, 312)
-    if (fc.sys.Sys.ioctl(vm.vcpus[s.current].fd, fc.kvm.GET_SREGS, segments.addr) ?? -1) != 0 { segments.clear() }
-    for i in SEGMENTS { raw.push_u32_le(segments.get16(i * 24 + 12).to_u32()) }
+    if fc.arch.is_arm() {
+        raw = try { fc.gdb_arm.read(vm.vcpus[s.current].fd, s.scratch.sub(0, 1024))? } catch { fc.sys.Error { .. } => [] }
+    } else {
+        let r = s.regs(vm, s.current)
+        for i in ORDER { raw.push_u64_le(r.get64(i * 8)) }
+        raw.push_u32_le(r.get32(136))
+        let segments = s.scratch.sub(2048, 312)
+        if (fc.sys.Sys.ioctl(vm.vcpus[s.current].fd, fc.kvm.GET_SREGS, segments.addr) ?? -1) != 0 { segments.clear() }
+        for i in SEGMENTS { raw.push_u32_le(segments.get16(i * 24 + 12).to_u32()) }
+    }
     let out: Vec<u8> = []
     for b in raw { hex(mut out, b) }
     out
@@ -181,6 +189,7 @@ fn Server.read_registers(s: Server, vm: fc.vmm.Vm) -> Vec<u8> needs { fc.sys.Sys
 
 /// Sets registers from `first` on, as far as `data` goes. Segment selectors are left alone.
 fn Server.write_registers(s: Server, vm: fc.vmm.Vm, first: u64, data: [u8]) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    if fc.arch.is_arm() { return try { fc.gdb_arm.write(vm.vcpus[s.current].fd, first, data, s.scratch.sub(0, 1024))?; true } catch { fc.sys.Error { .. } => false } }
     let r = s.regs(vm, s.current)
     let at: u64 = 0
     for n in first..18 {
@@ -194,6 +203,15 @@ fn Server.write_registers(s: Server, vm: fc.vmm.Vm, first: u64, data: [u8]) -> b
 
 /// Gives vCPU `cpu` its breakpoints, and an exception to take if `inject` is not 0.
 fn Server.arm(s: Server, vm: fc.vmm.Vm, cpu: u64, inject: u32) needs { fc.sys.Sys, std.Unsafe } {
+    if fc.arch.is_arm() {
+        let b = s.scratch.sub(0, 1024)
+        let v = vm.vcpus[cpu]
+        try {
+            if inject == INJECT_BREAKPOINT { fc.gdb_arm.deliver(v.fd, v.run.get32(32), b)? }
+            fc.gdb_arm.set_debug(v.fd, s.hardware, s.software.len() > 0, s.stepping[cpu], b)?
+        } catch { fc.sys.Error { what } => fc.console.log(what) }
+        return
+    }
     // struct kvm_guest_debug: the control word, then DR0 to DR7.
     let b = s.scratch.sub(0, 72)
     b.clear()
@@ -209,9 +227,21 @@ fn Server.arm(s: Server, vm: fc.vmm.Vm, cpu: u64, inject: u32) needs { fc.sys.Sy
 
 // --- Stopping and going on ---
 
+/// Changes which interrupts a vCPU holds off; answers which it did. A step would otherwise end up in
+/// an interrupt handler.
+fn Server.hold_off(s: Server, vm: fc.vmm.Vm, cpu: u64, bits: u64) -> Option<u64> needs { fc.sys.Sys, std.Unsafe } {
+    let b = s.scratch.sub(0, 1024)
+    try {
+        let was = fc.arm.get(vm.vcpus[cpu].fd, fc.arm.PSTATE, b)?
+        fc.arm.set(vm.vcpus[cpu].fd, fc.arm.PSTATE, (was & (std.u64.MAX ^ fc.gdb_arm.HOLD_OFF)) | bits, b)?
+        .Some(was & fc.gdb_arm.HOLD_OFF)
+    } catch { fc.sys.Error { .. } => .None }
+}
+
 fn Server.resume(mut s: Server, vm: fc.vmm.Vm, actions: Vec<Action>) needs { fc.sys.Sys, std.Unsafe } {
     for i in 0..actions.len() {
         s.stepping[i] = actions[i] == .Step
+        if s.stepping[i] && fc.arch.is_arm() { s.held_off[i] = s.hold_off(vm, i, fc.gdb_arm.HOLD_OFF) }
         vm.gate.held[i].store(actions[i] == .Hold, .SeqCst)
         s.arm(vm, i, 0)
     }
@@ -232,12 +262,17 @@ fn Server.stopped(mut s: Server, cpu: u64, signal: str, why: str) needs { fc.sys
 /// Why vCPU `cpu` stopped, if that is GDB's concern: otherwise the guest set the breakpoint.
 fn Server.reason(s: Server, vm: fc.vmm.Vm, cpu: u64) -> Option<str> needs { fc.sys.Sys, std.Unsafe } {
     if s.stepping[cpu] { return .Some("") }
-    let rip = s.regs(vm, cpu).get64(128)
+    let rip = if fc.arch.is_arm() { try { fc.arm.get(vm.vcpus[cpu].fd, fc.arm.PC, s.scratch.sub(0, 1024))? } catch { fc.sys.Error { .. } => 0 } } else { s.regs(vm, cpu).get64(128) }
     if s.physical(vm, cpu, rip) is .Some(gpa) {
         for (at, _) in s.software { if at == gpa { return .Some("swbreak:;") } }
     }
     for at in s.hardware { if at == rip { return .Some("hwbreak:;") } }
     .None
+}
+
+/// Gives the vCPUs that stepped their interrupts back.
+fn Server.after_steps(mut s: Server, vm: fc.vmm.Vm) needs { fc.sys.Sys, std.Unsafe } {
+    for i in 0..vm.vcpus.len() { if s.held_off[i] is .Some(bits) { let _ = s.hold_off(vm, i, bits); s.held_off[i] = .None } }
 }
 
 /// Deals with the vCPUs that ran into something.
@@ -246,6 +281,7 @@ fn Server.look(mut s: Server, vm: fc.vmm.Vm) needs { fc.sys.Sys, std.Unsafe } {
     for i in 0..vm.vcpus.len() { if vm.gate.hits[i].load(.SeqCst) != 0 { hits.push(i) } }
     if hits.len() == 0 { return }
     vm.pause()
+    s.after_steps(vm)
     // Others may have hit something on the way to the gate. Those not reported will do so again.
     for i in 0..vm.vcpus.len() {
         let hit = vm.gate.hits[i].swap(0, .SeqCst)
@@ -258,6 +294,14 @@ fn Server.look(mut s: Server, vm: fc.vmm.Vm) needs { fc.sys.Sys, std.Unsafe } {
     if s.running { vm.resume() }
 }
 
+fn Server.max_hardware(s: Server, vm: fc.vmm.Vm) -> u64 needs { fc.sys.Sys, std.Unsafe } {
+    if !fc.arch.is_arm() { return MAX_HARDWARE }
+    try { fc.gdb_arm.breakpoints(vm.vcpus[0].fd, s.scratch.sub(0, 1024))? } catch { fc.sys.Error { .. } => 0 }
+}
+
+/// Replaces an instruction, or on x86_64 its first byte.
+fn put_code(at: fc.sys.Raw, code: u32) needs { std.Unsafe } { if at.len == 1 { at.put8(0, code.to_u8()) } else { at.put32(0, code) } }
+
 fn Server.set_breakpoint(mut s: Server, vm: fc.vmm.Vm, p: [u8]) -> str needs { fc.sys.Sys, std.Unsafe } {
     let add = p[0] == 'Z'
     if p.len() < 4 || p[1] > '1' { return "" }
@@ -265,21 +309,22 @@ fn Server.set_breakpoint(mut s: Server, vm: fc.vmm.Vm, p: [u8]) -> str needs { f
     if p[1] == '1' {
         let list: Vec<u64> = []
         for h in s.hardware { if h != gva { list.push(h) } }
-        if add { if list.len() == MAX_HARDWARE { return "E01" }; list.push(gva) }
+        if add { if list.len() >= s.max_hardware(vm) { return "E01" }; list.push(gva) }
         s.hardware = move list
         return "OK"
     }
     let .Some(gpa) = s.physical(vm, s.current, gva) else { return "E01" }
-    let w = s.windows(vm, gva, 1)
-    if w.len() == 0 { return "E01" }
-    let list: Vec<(u64, u8)> = []
+    let size: u64 = fc.arch.pick(1, 4)
+    let w = s.windows(vm, gva, size)
+    if w.len() != 1 { return "E01" }
+    let list: Vec<(u64, u32)> = []
     let known = false
     for (at, old) in s.software {
         if at != gpa { list.push((at, old)); continue }
         known = true
-        if add { list.push((at, old)) } else { w[0].put8(0, old) }
+        if add { list.push((at, old)) } else { put_code(w[0], old) }
     }
-    if add && !known { list.push((gpa, w[0].get8(0))); w[0].put8(0, INT3) }
+    if add && !known { list.push((gpa, if size == 1 { w[0].get8(0).to_u32() } else { w[0].get32(0) })); put_code(w[0], fc.arch.pick(INT3, fc.gdb_arm.BREAK)) }
     s.software = move list
     "OK"
 }
@@ -322,7 +367,7 @@ fn Server.command(mut s: Server, vm: fc.vmm.Vm, p: [u8]) -> bool needs { fc.sys.
         'G' => s.say(if s.write_registers(vm, 0, bytes(p, 1)) { "OK" } else { "E01" }),
         'P' => {
             let (which, end) = number(p, 1)
-            s.say(if which < 18 && s.write_registers(vm, which, bytes(p, end + 1)) { "OK" } else { "E01" })
+            s.say(if which < fc.arch.pick(18, fc.gdb_arm.COUNT) && s.write_registers(vm, which, bytes(p, end + 1)) { "OK" } else { "E01" })
         },
         'm' => {
             let (at, end) = number(p, 1)
@@ -364,10 +409,11 @@ fn Server.command(mut s: Server, vm: fc.vmm.Vm, p: [u8]) -> bool needs { fc.sys.
             else if starts(p, "qXfer:features:read:target.xml:") {
                 let (at, end) = number(p, 31)
                 let (len, _) = number(p, end + 1)
-                let from = std.num.min(at, TARGET.len())
-                let to = std.num.min(from + std.num.min(len, 4096), TARGET.len())
-                let out: Vec<u8> = [if to < TARGET.len() { 'm' } else { 'l' }]
-                out.push_bytes(std.bytes.of_str(TARGET)[from..to])
+                let text = if fc.arch.is_arm() { fc.gdb_arm.TARGET } else { TARGET }
+                let from = std.num.min(at, text.len())
+                let to = std.num.min(from + std.num.min(len, 4096), text.len())
+                let out: Vec<u8> = [if to < text.len() { 'm' } else { 'l' }]
+                out.push_bytes(std.bytes.of_str(text)[from..to])
                 s.send(out)
             }
             else if starts(p, "qfThreadInfo") { s.say(Server.threads(n)) }
@@ -412,7 +458,7 @@ pub fn Server.serve(mut s: Server, vm: fc.vmm.Vm, p: fc.sys.PollSet) -> bool nee
         let next = take(mut s.buf)
         match next {
             .Nothing => return true,
-            .Interrupt => { if s.running { vm.pause(); s.stopped(0, "02", "") } },
+            .Interrupt => { if s.running { vm.pause(); s.after_steps(vm); s.stopped(0, "02", "") } },
             .Damaged => { if !s.quiet { put(s.conn, "-") } },
             .Packet(body) => {
                 if !s.quiet { put(s.conn, "+") }

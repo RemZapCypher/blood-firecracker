@@ -135,11 +135,16 @@ fn snapshot_editor(args: Vec<str>) -> str needs { fc.sys.Sys, std.Unsafe } fails
 
 // --- CPU templates ---
 
-/// One register a template sets: a CPUID register, or an MSR, whose number is in `leaf`.
+/// One register a template sets: a CPUID register, or an MSR or an aarch64 register, whose number is in
+/// `leaf`. Only an aarch64 register has bits past 64, in `high_mask` and `high`.
 @derive(Copy, Eq, Show)
-pub struct Item { leaf: u32, subleaf: u32 = 0, flags: u32 = 0, register: u8, mask: u64, value: u64 }
+pub struct Item { leaf: u64, subleaf: u32 = 0, flags: u32 = 0, register: u8, mask: u64, value: u64, high_mask: u64 = 0, high: u64 = 0 }
 
 const MSR: u8 = 4
+const ARM: u8 = 5
+
+/// The aarch64 registers a dump leaves out, as they change by themselves: CNTV_CVAL_EL0, CNTPCT_EL0, PC.
+const HIDDEN_REGS: [u64; 3] = [0x603000000013df1a, 0x603000000013df01, 0x6030000000100040]
 
 /// The MSRs a dump leaves out, as (first, count): those KVM may refuse to read (the PMU, nested
 /// virtualization, Hyper-V), then those that depend on time or that a guest cannot use.
@@ -164,32 +169,38 @@ fn find(list: Vec<Item>, like: Item) -> Option<u64> {
 /// Where an item sorts: CPUID before MSRs, then by number.
 fn place(i: Item) -> str {
     let out = if i.register == MSR { "1" } else { "0" }
-    for n in [i.leaf, i.subleaf, i.flags, i.register.to_u32()] { out.push(std.text.fmt_hex_u64(n.to_u64(), 8)) }
+    out.push(std.text.fmt_hex_u64(i.leaf, 16))
+    for n in [i.subleaf, i.flags, i.register.to_u32()] { out.push(std.text.fmt_hex_u64(n.to_u64(), 8)) }
     out
 }
 
 /// A template's changes, sorted. The last change to a register wins.
 pub fn items(t: fc.template.Template) -> Vec<Item> {
     let all: Vec<Item> = []
-    for c in t.leaves { all.push(Item { leaf: c.leaf, subleaf: c.subleaf, flags: c.flags, register: c.register, mask: c.mask.to_u64(), value: c.value.to_u64() }) }
-    for c in t.msrs { all.push(Item { leaf: c.msr, register: MSR, mask: c.mask, value: c.value }) }
+    for c in t.leaves { all.push(Item { leaf: c.leaf.to_u64(), subleaf: c.subleaf, flags: c.flags, register: c.register, mask: c.mask.to_u64(), value: c.value.to_u64() }) }
+    for c in t.msrs { all.push(Item { leaf: c.msr.to_u64(), register: MSR, mask: c.mask, value: c.value }) }
+    for c in t.regs { all.push(Item { leaf: c.id, register: ARM, mask: c.mask[0], value: c.value[0], high_mask: c.mask[1], high: c.value[1] }) }
     let out: Vec<Item> = []
     for i in all { if find(out, i) is .Some(n) { out[n] = i } else { out.push(i) } }
     out.sort_by_key({ i => place(i) })
     out
 }
 
+fn Item.bits(i: Item) -> u64 { if i.register == MSR { 64 } else if i.register == ARM { fc.arm.size_of(i.leaf) * 8 } else { 32 } }
+
 fn bitmap(i: Item) -> str {
     let out = "0b"
-    let bits: u64 = if i.register == MSR { 64 } else { 32 }
+    let bits = i.bits()
     for n in 0..bits {
         let bit = bits - 1 - n
-        out.push(if (i.mask >> bit) & 1 == 0 { "x" } else if (i.value >> bit) & 1 == 1 { "1" } else { "0" })
+        let mask = if bit < 64 { i.mask } else { i.high_mask }
+        let value = if bit < 64 { i.value } else { i.high }
+        out.push(if (mask >> (bit % 64)) & 1 == 0 { "x" } else if (value >> (bit % 64)) & 1 == 1 { "1" } else { "0" })
     }
     out
 }
 
-fn hex(n: u32) -> str { "0x${std.text.fmt_hex_u64(n.to_u64(), 1)}" }
+fn hex(n: u64) -> str { "0x${std.text.fmt_hex_u64(n, 1)}" }
 
 /// `n` in binary, without leading zeros.
 fn binary(n: u32) -> str {
@@ -212,18 +223,19 @@ pub fn json(list: Vec<Item>, pad: str) -> str {
     let i: u64 = 0
     while i < list.len() {
         let first = list[i]
-        if first.register == MSR {
+        if first.register >= MSR {
             msrs.push("{\n$p  \"addr\": \"${hex(first.leaf)}\",\n$p  \"bitmap\": \"${bitmap(first)}\"\n$p}")
             i += 1
             continue
         }
         let registers: Vec<str> = []
-        while i < list.len() && list[i].is_like(Item { register: list[i].register, ..first }) && list[i].register != MSR {
+        while i < list.len() && list[i].is_like(Item { register: list[i].register, ..first }) && list[i].register < MSR {
             registers.push("{\n$p      \"register\": \"${fc.template.REGISTERS[list[i].register.to_u64()]}\",\n$p      \"bitmap\": \"${bitmap(list[i])}\"\n$p    }")
             i += 1
         }
-        leaves.push("{\n$p  \"leaf\": \"${hex(first.leaf)}\",\n$p  \"subleaf\": \"${hex(first.subleaf)}\",\n$p  \"flags\": ${first.flags},\n$p  \"modifiers\": ${listed(registers, "$p  ")}\n$p}")
+        leaves.push("{\n$p  \"leaf\": \"${hex(first.leaf)}\",\n$p  \"subleaf\": \"${hex(first.subleaf.to_u64())}\",\n$p  \"flags\": ${first.flags},\n$p  \"modifiers\": ${listed(registers, "$p  ")}\n$p}")
     }
+    if fc.arch.is_arm() { return "{\n$pad  \"kvm_capabilities\": [],\n$pad  \"vcpu_features\": [],\n$pad  \"reg_modifiers\": ${listed(msrs, "$pad  ")}\n$pad}" }
     "{\n$pad  \"kvm_capabilities\": [],\n$pad  \"cpuid_modifiers\": ${listed(leaves, "$pad  ")},\n$pad  \"msr_modifiers\": ${listed(msrs, "$pad  ")}\n$pad}"
 }
 
@@ -236,14 +248,18 @@ pub fn strip(templates: Vec<Vec<Item>>) -> Vec<Vec<Item>> {
             let i = item
             let shared = true
             let differs: u64 = 0
+            let differs_high: u64 = 0
             // Compared with the first template, as Firecracker does.
             let .Some(f) = find(templates[0], i) else { left.push(i); continue }
             let first = templates[0][f]
             for other in templates {
-                if find(other, i) is .Some(n) { differs |= (other[n].value & other[n].mask) ^ (first.value & first.mask) } else { shared = false }
+                if find(other, i) is .Some(n) {
+                    differs |= (other[n].value & other[n].mask) ^ (first.value & first.mask)
+                    differs_high |= (other[n].high & other[n].high_mask) ^ (first.high & first.high_mask)
+                } else { shared = false }
             }
             if !shared { left.push(i); continue }
-            if differs != 0 { i.mask = i.mask & differs; left.push(i) }
+            if differs != 0 || differs_high != 0 { i.mask &= differs; i.high_mask &= differs_high; left.push(i) }
         }
         out.push(left)
     }
@@ -253,15 +269,18 @@ pub fn strip(templates: Vec<Vec<Item>>) -> Vec<Vec<Item>> {
 /// Fails unless `config` has every bit of `template`.
 pub fn verify(template: Vec<Item>, config: Vec<Item>) fails { fc.sys.Error } {
     for t in template {
-        let key = if t.register == MSR { "index=${hex(t.leaf)}" }
-            else { "leaf=${hex(t.leaf)}, subleaf=${hex(t.subleaf)}, flags=${binary(t.flags)}, register=${fc.template.REGISTERS[t.register.to_u64()]}" }
+        let key = if t.register == ARM { "ID=${hex(t.leaf)}" } else if t.register == MSR { "index=${hex(t.leaf)}" }
+            else { "leaf=${hex(t.leaf)}, subleaf=${hex(t.subleaf.to_u64())}, flags=${binary(t.flags)}, register=${fc.template.REGISTERS[t.register.to_u64()]}" }
         let .Some(n) = find(config, t) else { fail error("$key not found in CPU configuration.") }
-        let want = Item { mask: std.u64.MAX, value: t.value & t.mask, ..t }
-        let got = Item { mask: std.u64.MAX, value: config[n].value & t.mask, ..t }
-        if want.value == got.value { continue }
+        let want = Item { mask: std.u64.MAX, high_mask: std.u64.MAX, value: t.value & t.mask, high: t.high & t.high_mask, ..t }
+        let got = Item { mask: std.u64.MAX, high_mask: std.u64.MAX, value: config[n].value & t.mask, high: config[n].high & t.high_mask, ..t }
+        if want == got { continue }
         let marks = ""
-        let bits: u64 = if t.register == MSR { 64 } else { 32 }
-        for b in 0..bits { marks.push(if ((want.value ^ got.value) >> (bits - 1 - b)) & 1 == 1 { "^" } else { " " }) }
+        for n in 0..t.bits() {
+            let bit = t.bits() - 1 - n
+            let apart = if bit < 64 { want.value ^ got.value } else { want.high ^ got.high }
+            marks.push(if (apart >> (bit % 64)) & 1 == 1 { "^" } else { " " })
+        }
         fail error("Value for $key mismatched.\n* CPU template     : ${bitmap(want)}\n* CPU configuration: ${bitmap(got)}\n* Diff             :   $marks")
     }
 }
@@ -274,11 +293,24 @@ fn machine(o: Vec<(str, Vec<str>)>) -> fc.config.Config needs { fc.sys.Sys, std.
     c
 }
 
-/// The CPUID and MSRs the first vCPU of `c` starts with.
+/// The CPUID and MSRs, or on aarch64 the registers, the first vCPU of `c` starts with.
 fn dump(c: fc.config.Config) -> Vec<Item> needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
     let (kvm, vcpu) = fc.vmm.sample(c)?
     let t = fc.template.none()
     let buf = fc.sys.alloc(32768)?
+    if fc.arch.is_arm() {
+        for id in fc.arm.registers(vcpu)? {
+            let size = fc.arm.size_of(id)
+            let hidden = false
+            for h in HIDDEN_REGS { if h == id { hidden = true } }
+            // Templates know no other sizes.
+            if (size != 4 && size != 8 && size != 16) || hidden { continue }
+            let bytes = fc.arm.value(vcpu, id, buf)?
+            while bytes.len() < 16 { bytes.push(0) }
+            t.regs.push(fc.template.RegChange { id, mask: [std.u64.MAX, if size == 16 { std.u64.MAX } else { 0 }], value: [std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8)] })
+        }
+        return items(t)
+    }
     buf.put32(0, 256)
     let _ = fc.sys.ioctl(vcpu, fc.snapshot.GET_CPUID2, buf.addr, "cannot read CPUID")?
     let amd = false

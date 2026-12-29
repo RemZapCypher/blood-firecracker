@@ -1,4 +1,4 @@
-/// Loads an ELF `vmlinux` or a bzImage into guest memory, from `arch/x86_64/mod.rs::load_kernel`
+/// Loads an ELF `vmlinux` or a bzImage, or an aarch64 `Image`, into guest memory, from `arch/*/mod.rs::load_kernel`
 /// and the `linux-loader` crate.
 namespace fc.loader
 
@@ -27,7 +27,7 @@ pub fn load(m: fc.mem.GuestMemory, path: str) -> Kernel needs { fc.sys.Sys, std.
     let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
     let head = fc.sys.alloc(4096)?
     if !fc.sys.read_exact(fd, head, 0) { fail bad("file is shorter than its header") }
-    let k = if head.get32(0) == 0x464c457f { load_elf(m, fd, head)? } else { load_bzimage(m, fd, head)? }
+    let k = if fc.arch.is_arm() { load_image(m, fd, head)? } else if head.get32(0) == 0x464c457f { load_elf(m, fd, head)? } else { load_bzimage(m, fd, head)? }
     let _ = fc.sys.Sys.close(fd) ?? -1
     k
 }
@@ -98,13 +98,31 @@ fn load_bzimage(m: fc.mem.GuestMemory, fd: i32, head: fc.sys.Raw) -> Kernel need
     }
 }
 
-/// Loads the initrd at the top of low memory, page-aligned.
+/// Loads an aarch64 `Image`, which runs from its first byte.
+fn load_image(m: fc.mem.GuestMemory, fd: i32, head: fc.sys.Raw) -> Kernel needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if head.get32(56) != 0x644d5241 { fail bad("not an aarch64 Image") }
+    // Kernels before 3.17 have no size, and load where they always did.
+    let offset = if head.get64(16) == 0 { 0x80000 } else { head.get64(8) }
+    if offset >= fc.layout.ARM_SYSTEM_SIZE { fail bad("its text offset is too large") }
+    let addr = fc.layout.ARM_RAM_START + fc.layout.ARM_SYSTEM_SIZE + offset
+    read_to_guest(m, fd, 0, addr, fc.sys.file_size(fd)?)?
+    Kernel { entry: fc.cpu.Entry { addr, protocol: .Linux64 }, setup_header: .None }
+}
+
+/// Where the device tree goes: the end of the first region of RAM.
+pub fn fdt_address(m: fc.mem.GuestMemory) -> u64 {
+    let r = m.regions[0]
+    r.gpa + r.host.len.saturating_sub(fc.layout.ARM_FDT_MAX_SIZE)
+}
+
+/// Loads the initrd at the top of low memory, or below the device tree, page-aligned.
 pub fn load_initrd(m: fc.mem.GuestMemory, path: str) -> fc.layout.Range needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
     let size = fc.sys.file_size(fd)?
-    let low = m.regions[0].host.len
+    let first = m.regions[0].gpa
+    let low = if fc.arch.is_arm() { fdt_address(m) - first } else { m.regions[0].host.len }
     if size == 0 || size > low { fail fc.sys.Error { what: "initrd $path is empty or larger than guest memory" } }
-    let start = (low - size) / 4096 * 4096
+    let start = first + (low - size) / 4096 * 4096
     read_to_guest(m, fd, 0, start, size)?
     let _ = fc.sys.Sys.close(fd) ?? -1
     fc.layout.Range { start, size }

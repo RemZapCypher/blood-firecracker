@@ -8,7 +8,11 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 
 ## What works
 
-- x86_64 guests on Linux/KVM, 1 to 32 vCPUs
+- x86_64 and aarch64 guests on Linux/KVM, 1 to 32 vCPUs. aarch64 has only run on hosts that QEMU
+  emulates, never on real hardware
+- On aarch64: `Image` kernels, a device tree, GICv3 with ITS or GICv2, a PL031 clock and a PL061 power
+  button (`SendCtrlAltDel` presses it), custom CPU templates and V1N1. With GICv2, snapshots also keep each vCPU's
+  own interrupt lines, which Firecracker leaves out; without them a restored guest gets no timer interrupts
 - ELF `vmlinux` (PVH and 64-bit entry) and `bzImage` kernels, with or without an initrd
 - ACPI and MP tables, CPUID normalization for Intel and AMD hosts, and CPU templates: custom ones
   (`/cpu-config`) and the built-in C3, T2, T2S, T2CL and T2A
@@ -44,9 +48,10 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 
 ## Not ported yet
 
-aarch64, device passthrough (`/device-passthrough`), and Nitro enclaves (`/enclave`): the last two need hardware
+Device passthrough (`/device-passthrough`), and Nitro enclaves (`/enclave`): they need hardware
 that was not at hand. Firecracker's development tools for Rust (`clippy-tracing`, `log-instrument`) have no use
-here. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
+here. Guest-initiated I/O runs on the vCPU thread, not on a device thread. On aarch64, a snapshot does not warn
+that it came from a CPU of another manufacturer.
 
 ## Build and run
 
@@ -56,6 +61,12 @@ Needs Blood 0.0.26, Clang 16 or newer, and access to `/dev/kvm`.
 blood build -o build/firecracker
 ./build/firecracker --no-api --config-file vm.json
 ./build/firecracker --api-sock /tmp/fc.sock
+```
+
+For aarch64, build with a sysroot that holds `usr/lib/aarch64-linux-musl`:
+
+```sh
+BLOOD_MUSL_SYSROOT=/path/to/sysroot blood build --target aarch64-unknown-linux-musl -o build/aarch64/firecracker
 ```
 
 The jailer is the same program under another name, and needs a static build, which needs a musl sysroot:
@@ -81,8 +92,11 @@ sudo build/static/jailer --id vm-1 --exec-file build/static/firecracker --uid 12
 with every device attached, `tests/snapshot.sh` saves and restores one, `tests/shape.sh`
 covers CPU templates and kinds of memory, `tests/memory.sh` pmem, hotplug, hinting and reporting,
 `tests/disk.sh` the block device's options, `tests/pci.sh` PCI and hot-plug, `tests/gdb.sh` debugging, `tests/tools.sh` the helper programs, and `tests/jail.sh` boots one in a jail.
-No test needs root, so two things the jailer does are untested: making device nodes and writing cgroup limits. Nor has
-anything run on an AMD host, on 2 MiB pages, or with a built-in CPU template: those need hardware or root.
+`tests/arm.sh` tests the aarch64 build in an emulated ARM host; its first lines say what it needs.
+
+No test needs root. The jailer makes device nodes and writes cgroup limits only as root, so only `tests/arm.sh`
+covers that, inside the emulated host. Nothing has run on an AMD host, on 2 MiB pages, on real ARM hardware, or with
+a built-in CPU template: those need hardware or root.
 The tests read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see
 its getting-started guide).
 

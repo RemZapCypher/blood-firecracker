@@ -1,0 +1,130 @@
+/// What an aarch64 machine has in place of a CMOS clock and a keyboard controller: a PL031 real-time
+/// clock, and a PL061 GPIO controller with the power button on its first pin. From
+/// `devices/legacy/{rtc_pl031,gpio_pl061}.rs` and the `vm-superio` crate.
+namespace fc.legacy
+
+const RTC_ID: [u8; 8] = [0x31, 0x10, 0x04, 0x00, 0x0d, 0xf0, 0x05, 0xb1]
+const GPIO_ID: [u8; 12] = [0, 0, 0, 0, 0x61, 0x10, 0x04, 0x00, 0x0d, 0xf0, 0x05, 0xb1]
+const BUTTON: u8 = 1
+
+/// The clock ticks in seconds from the host's time, plus `offset`. It raises no interrupt.
+pub struct Rtc { offset: u32 = 0, load: u32 = 0, alarm: u32 = 0, mask: u32 = 0 }
+
+/// Reads the register at `offset`; `now` is the host's time in seconds.
+pub fn Rtc.read(r: Rtc, offset: u64, now: u32) -> u32 {
+    if offset >= 0xfe0 && offset < 0x1000 { return RTC_ID[(offset - 0xfe0) / 4].to_u32() }
+    match offset {
+        0x00 => now.wrapping_add(r.offset),
+        0x04 => r.alarm,
+        0x08 => r.load,
+        0x0c => 1, // always on
+        0x10 => r.mask,
+        _ => 0,
+    }
+}
+
+pub fn Rtc.write(mut r: Rtc, offset: u64, v: u32, now: u32) {
+    match offset {
+        0x04 => r.alarm = v,
+        0x08 => { r.load = v; r.offset = v.wrapping_sub(now) },
+        0x10 => r.mask = v & 1,
+        _ => {},
+    }
+}
+
+/// `release` marks the inputs that go low once the guest has read them.
+pub struct Gpio {
+    data: u8 = 0, outputs: u8 = 0, level: u8 = 0, both: u8 = 0, event: u8 = 0, mask: u8 = 0, raw: u8 = 0, alternate: u8 = 0,
+    release: u8 = 0,
+}
+
+fn not(v: u8) -> u8 { v ^ 0xff }
+
+pub fn Gpio.pending(g: Gpio) -> u8 { g.raw & g.mask }
+
+/// Brings the interrupts of level-sensitive lines up to date; answers whether one not in `before`
+/// is now pending.
+fn Gpio.settle(mut g: Gpio, before: u8) -> bool {
+    g.raw = (g.raw & not(g.level)) | (not(g.data ^ g.event) & g.level)
+    not(before) & g.pending() != 0
+}
+
+/// Drives the inputs in `lines`; answers whether to interrupt the guest.
+fn Gpio.drive(mut g: Gpio, lines: u8, high: bool) -> bool {
+    let before = g.pending()
+    let old = g.data
+    let inputs = lines & not(g.outputs)
+    g.data = if high { g.data | inputs } else { g.data & not(inputs) }
+    let edges = (old ^ g.data) & not(g.level)
+    g.raw |= edges & (g.both | not(g.data ^ g.event))
+    g.settle(before)
+}
+
+/// Presses the power button, until the guest looks. None if the guest made its pin an output.
+pub fn Gpio.press(mut g: Gpio) -> Option<bool> {
+    if g.outputs & BUTTON != 0 { return .None }
+    g.release |= BUTTON
+    .Some(g.drive(BUTTON, true))
+}
+
+/// Reads the register at `offset`: its value, and whether to interrupt the guest.
+pub fn Gpio.read(mut g: Gpio, offset: u64) -> (u8, bool) {
+    if offset < 0x400 {
+        // The address says which pins the access is about.
+        let pins = (offset >> 2).to_u8()
+        let v = g.data & pins
+        let released = g.release & pins & not(g.outputs)
+        g.release &= not(released)
+        return (v, released != 0 && g.drive(released, false))
+    }
+    if offset >= 0xfd0 && offset < 0x1000 { return (GPIO_ID[(offset - 0xfd0) / 4], false) }
+    let v = match offset {
+        0x400 => g.outputs,
+        0x404 => g.level,
+        0x408 => g.both,
+        0x40c => g.event,
+        0x410 => g.mask,
+        0x414 => g.raw,
+        0x418 => g.pending(),
+        0x420 => g.alternate,
+        _ => 0,
+    }
+    (v, false)
+}
+
+/// Writes the register at `offset`; answers whether to interrupt the guest.
+pub fn Gpio.write(mut g: Gpio, offset: u64, v: u8) -> bool {
+    let before = g.pending()
+    match offset {
+        0x400 => { g.outputs = v; return false },
+        0x404 => g.level = v,
+        0x408 => g.both = v,
+        0x40c => g.event = v,
+        0x410 => { g.mask = v; return not(before) & g.pending() != 0 },
+        0x41c => g.raw &= not(v),
+        0x420 => { g.alternate = v; return false },
+        _ => {
+            if offset < 0x400 {
+                let pins = (offset >> 2).to_u8() & g.outputs
+                g.data = (g.data & not(pins)) | (v & pins)
+            }
+            return false
+        },
+    }
+    g.settle(before)
+}
+
+pub fn save(r: Rtc, g: Gpio, mut out: Vec<u8>) {
+    for v in [r.offset, r.load, r.alarm, r.mask] { out.push_u32_le(v) }
+    fc.state.put_blob(mut out, [g.data, g.outputs, g.level, g.both, g.event, g.mask, g.raw, g.alternate, g.release])
+}
+
+pub fn restore(mut r: fc.state.Reader) -> (Rtc, Gpio) fails { fc.sys.Error } {
+    let offset = r.u32()?
+    let load = r.u32()?
+    let alarm = r.u32()?
+    let rtc = Rtc { offset, load, alarm, mask: r.u32()? }
+    let b = r.blob()?
+    if b.len() != 9 { fail fc.sys.Error { what: "invalid snapshot: bad GPIO controller" } }
+    (rtc, Gpio { data: b[0], outputs: b[1], level: b[2], both: b[3], event: b[4], mask: b[5], raw: b[6], alternate: b[7], release: b[8] })
+}

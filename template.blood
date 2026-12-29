@@ -1,5 +1,5 @@
-/// CPU templates: changes to the CPUID and MSRs a guest starts with, from `cpu_config/templates.rs`
-/// and `x86_64/{custom_cpu_template,static_cpu_templates}`.
+/// CPU templates: changes to the CPUID and MSRs, or to the registers of an aarch64 CPU, that a guest starts with, from `cpu_config/templates.rs`
+/// and `{x86_64,aarch64}/{custom_cpu_template,static_cpu_templates}`.
 namespace fc.template
 
 @derive(Copy)
@@ -7,27 +7,39 @@ pub struct LeafChange { leaf: u32, subleaf: u32, flags: u32, register: u8, mask:
 @derive(Copy)
 pub struct MsrChange { msr: u32, mask: u64, value: u64 }
 
-/// `leaves` holds one entry per register; `caps` adds KVM capabilities to require, or drops them.
-pub struct Template { caps: Vec<(u32, bool)>, leaves: Vec<LeafChange>, msrs: Vec<MsrChange> }
+/// A change to a word of an aarch64 vCPU's features.
+@derive(Copy)
+pub struct FeatureChange { index: u32, mask: u32, value: u32 }
+/// A change to an aarch64 register of up to 128 bits, given as two halves, the low one first.
+@derive(Copy)
+pub struct RegChange { id: u64, mask: [u64; 2], value: [u64; 2] }
 
-pub fn none() -> Template { Template { caps: [], leaves: [], msrs: [] } }
+/// `leaves` holds one entry per register; `caps` adds KVM capabilities to require, or drops them.
+/// x86_64 has `leaves` and `msrs`; aarch64 has `features` and `regs`.
+pub struct Template {
+    caps: Vec<(u32, bool)>, leaves: Vec<LeafChange> = [], msrs: Vec<MsrChange> = [],
+    features: Vec<FeatureChange> = [], regs: Vec<RegChange> = [],
+}
+
+pub fn none() -> Template { Template { caps: [] } }
 
 fn bad(what: str) -> fc.sys.Error { fc.sys.Error { what: "Invalid CPU template: $what" } }
 
-/// Reads `0b01x_`: the mask of the bits given, and their values.
-fn bitmap(s: str, bits: u64) -> (u64, u64) fails { fc.sys.Error } {
-    let mask: u64 = 0
-    let value: u64 = 0
+/// Reads `0b01x_`: the mask of the bits given, and their values, as two halves with the low one first.
+fn wide_bitmap(s: str, bits: u64) -> ([u64; 2], [u64; 2]) fails { fc.sys.Error } {
+    let mask: [u64; 2] = [0; 2]
+    let value: [u64; 2] = [0; 2]
     let n: u64 = 0
     let from: u64 = if s.starts_with("0b") { 2 } else { 0 }
     for i in from..s.len() {
         let b = s.byte(from + s.len() - 1 - i)
         if b == '_' { continue }
         if n == bits { fail bad("bitmap $s is too long") }
+        let bit = 1u64 << (n % 64)
         match b {
             'x' => {},
-            '0' => { mask |= 1 << n },
-            '1' => { mask |= 1 << n; value |= 1 << n },
+            '0' => { mask[n / 64] |= bit },
+            '1' => { mask[n / 64] |= bit; value[n / 64] |= bit },
             _ => fail bad("bitmap $s holds an unknown character"),
         }
         n += 1
@@ -35,8 +47,15 @@ fn bitmap(s: str, bits: u64) -> (u64, u64) fails { fc.sys.Error } {
     (mask, value)
 }
 
+fn bitmap(s: str, bits: u64) -> (u64, u64) fails { fc.sys.Error } {
+    let (mask, value) = wide_bitmap(s, bits)?
+    (mask[0], value[0])
+}
+
 /// Reads a number written as `0x1f`, `0b101` or `31`.
-fn number(s: str) -> u32 fails { fc.sys.Error } {
+fn number(s: str) -> u32 fails { fc.sys.Error } { wide_number(s, 0xffffffff)?.to_u32() }
+
+pub fn wide_number(s: str, most: u64) -> u64 fails { fc.sys.Error } {
     let n: u64 = 0
     let radix: u64 = if s.starts_with("0x") { 16 } else if s.starts_with("0b") { 2 } else { 10 }
     let from: u64 = if radix == 10 { 0 } else { 2 }
@@ -46,16 +65,17 @@ fn number(s: str) -> u32 fails { fc.sys.Error } {
         let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
             else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 99 }
         if d >= radix { fail bad("$s is not a number") }
+        if n > (most - d) / radix { fail bad("$s is too large") }
         n = n * radix + d
-        if n > 0xffffffff { fail bad("$s is too large") }
     }
-    n.to_u32()
+    n
 }
 
 pub const REGISTERS: [str; 4] = ["eax", "ebx", "ecx", "edx"]
 
 pub fn read(j: std.json.Cursor) -> Template fails { std.json.Bad, fc.sys.Error } {
-    fc.config.known(j, ["kvm_capabilities", "cpuid_modifiers", "msr_modifiers"])?
+    let arm = fc.arch.is_arm()
+    fc.config.known(j, if arm { ["kvm_capabilities", "vcpu_features", "reg_modifiers"] } else { ["kvm_capabilities", "cpuid_modifiers", "msr_modifiers"] })?
     let t = none()
     if j.opt_field("kvm_capabilities")? is .Some(list) {
         let it = list
@@ -66,6 +86,7 @@ pub fn read(j: std.json.Cursor) -> Template fails { std.json.Bad, fc.sys.Error }
             t.caps.push((n.to_u32(), !off))
         }
     }
+    if arm { read_arm(j, mut t)?; return t }
     if j.opt_field("cpuid_modifiers")? is .Some(list) {
         let it = list
         while it.next_elem()? is .Some(e) {
@@ -93,6 +114,28 @@ pub fn read(j: std.json.Cursor) -> Template fails { std.json.Bad, fc.sys.Error }
     t
 }
 
+fn read_arm(j: std.json.Cursor, mut t: Template) fails { std.json.Bad, fc.sys.Error } {
+    if j.opt_field("vcpu_features")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(e) {
+            let index = e.field("index")?.as_u64()?
+            if index > 6 { fail bad("vCPU features have no word $index") }
+            let (mask, value) = bitmap(e.field("bitmap")?.as_str()?, 32)?
+            t.features.push(FeatureChange { index: index.to_u32(), mask: mask.to_u32(), value: value.to_u32() })
+        }
+    }
+    if j.opt_field("reg_modifiers")? is .Some(list) {
+        let it = list
+        while it.next_elem()? is .Some(e) {
+            let id = wide_number(e.field("addr")?.as_str()?, std.u64.MAX)?
+            let size = fc.arm.size_of(id)
+            if size != 4 && size != 8 && size != 16 { fail bad("only registers of 32, 64 and 128 bits can be changed") }
+            let (mask, value) = wide_bitmap(e.field("bitmap")?.as_str()?, size * 8)?
+            t.regs.push(RegChange { id, mask, value })
+        }
+    }
+}
+
 pub fn parse(text: str) -> Template fails { fc.sys.Error } {
     try { read(std.json.Cursor.new(std.bytes.of_str(text)))? } catch {
         std.json.Bad { .. } => fail bad("malformed JSON, or a field that is missing or has the wrong type"),
@@ -108,6 +151,9 @@ const MILAN: u32 = 0xa00f11
 const INTEL: u32 = 0x756e6547
 pub const AMD: u32 = 0x68747541
 
+/// The names of the built-in templates.
+pub fn names() -> Vec<str> { if fc.arch.is_arm() { ["None", "V1N1"] } else { ["None", "C3", "T2", "T2S", "T2CL", "T2A"] } }
+
 /// The built-in template `name`, whatever the host.
 pub fn built_in(name: str) -> Template fails { fc.sys.Error } {
     parse(match name {
@@ -116,6 +162,7 @@ pub fn built_in(name: str) -> Template fails { fc.sys.Error } {
         "T2S" => T2S,
         "T2CL" => T2CL,
         "T2A" => T2A,
+        "V1N1" => V1N1,
         _ => fail bad("unknown static template $name"),
     })?
 }
@@ -131,6 +178,14 @@ pub fn named(name: str, vendor: u32, version: u32) -> Template fails { fc.sys.Er
     if vendor != (if name == "T2A" { AMD } else { INTEL }) { fail bad("CPU vendor mismatched between actual CPU and CPU template.") }
     for m in models { if version & 0xfff0fff == m { return built_in(name)? } }
     fail bad("The current CPU model is not permitted to apply the CPU template.")
+}
+
+/// The built-in aarch64 template `name`, if this host's CPU may use it: it makes a Neoverse V1 look
+/// like an N1.
+pub fn named_arm(name: str, midr: u64) -> Template fails { fc.sys.Error } {
+    // The implementer, Arm, and the part number.
+    if midr >> 24 & 0xff != 0x41 || midr >> 4 & 0xfff != 0xd40 { fail bad("The current CPU model is not permitted to apply the CPU template.") }
+    built_in(name)?
 }
 
 /// Changes the CPUID KVM offers. A leaf that KVM lacks is a mistake in the template.
@@ -218,5 +273,15 @@ const T2A: str = r#"{
  ],
  "msr_modifiers": [
 
+ ]
+}"#
+
+/// ID_AA64PFR0, ISAR0, ISAR1 and MMFR2.
+const V1N1: str = r#"{
+ "reg_modifiers": [
+  {"addr":"0x603000000013c020","bitmap":"0bxxxxxxxxxxxx0000xxxxxxxxxxxx0000xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},
+  {"addr":"0x603000000013c030","bitmap":"0b0000xxxx00000000xxxx000000000000xxxxxxxxxxxxxxxx0001xxxxxxxxxxxx"},
+  {"addr":"0x603000000013c031","bitmap":"0bxxxxxxxx000000000000xxxxxxxxxxxxxxxxxxxx000100000000xxxxxxxx0001"},
+  {"addr":"0x603000000013c03a","bitmap":"0bxxxxxxxxxxxxxxxxxxxxxxxxxxxx0000xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
  ]
 }"#

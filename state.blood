@@ -2,8 +2,8 @@
 /// blobs between a magic number and a CRC-64. It is this program's own format, not Firecracker's.
 namespace fc.state
 
-/// "FBLBSNP" and a digit: the format's version.
-const MAGIC: u64 = 0x33504e53424c4246
+/// "FBLBSNP" and a digit: the format's version. An aarch64 host writes "FBLBSNA".
+fn magic() -> u64 { fc.arch.pick(0x33504e53424c4246, 0x33414e53424c4246) }
 pub const VERSION: str = "3.0.0"
 
 pub struct Reader { data: Vec<u8>, at: u64 }
@@ -12,7 +12,7 @@ fn bad(why: str) -> fc.sys.Error { fc.sys.Error { what: "invalid snapshot: $why"
 
 pub fn start() -> Vec<u8> {
     let out: Vec<u8> = []
-    out.push_u64_le(MAGIC)
+    out.push_u64_le(magic())
     out
 }
 
@@ -36,7 +36,7 @@ pub fn put_blob(mut out: Vec<u8>, b: [u8]) {
 
 /// The version of the format `data` is in, which need not be this program's.
 pub fn version(data: [u8]) -> str fails { fc.sys.Error } {
-    if data.len() < 8 || std.bytes.load_u64_le(data, 0) << 8 != MAGIC << 8 { fail bad("this is not a snapshot of this program") }
+    if data.len() < 8 || std.bytes.load_u64_le(data, 0) << 8 != magic() << 8 { fail bad("this is not a snapshot of this program on this kind of CPU") }
     "${data[7] - '0'}.0.0"
 }
 
@@ -44,7 +44,7 @@ pub fn version(data: [u8]) -> str fails { fc.sys.Error } {
 pub fn open(move data: Vec<u8>) -> Reader fails { fc.sys.Error } {
     if data.len() < 16 { fail bad("the file is too short") }
     let end = data.len() - 8
-    if std.bytes.load_u64_le(data, 0) != MAGIC { fail bad("this is not a snapshot of this program") }
+    if std.bytes.load_u64_le(data, 0) != magic() { fail bad("this is not a snapshot of this program on this kind of CPU") }
     if std.bytes.load_u64_le(data, end) != crc64(data[0..end]) { fail bad("the checksum does not match") }
     data.truncate(end)
     Reader { data, at: 8 }

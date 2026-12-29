@@ -391,7 +391,7 @@ test "seccomp conditions compile to what they say" {
 }
 
 test "the built-in filters allow the VMM's calls and no others" {
-    let f = fc.seccomp.parse(fc.filters.DEFAULT)?
+    let f = fc.seccomp.parse(fc.filters.built_in())?
     let ok: u32 = 0x7fff0000
     let trap: u32 = 0x30000
     assert filtered(f.vcpu, 16, [5, 0xae80]) == ok // KVM_RUN
@@ -440,7 +440,7 @@ test "a PCI function: sizing and moving a BAR, masking interrupts" {
     r.ends[0].write_msix(0x800c, 4, 0, mut out)
     assert out.len() == 0
     r.write(p, r.ends[0].msix / 4, 2, 2, 0x8000)
-    assert r.out == [fc.pci.Message { addr: 0xfee00000, data: 0x41 }]
+    assert r.out.len() == 1 && r.out[0].addr == 0xfee00000 && r.out[0].data == 0x41
     assert r.ends[0].read_msix(0x48000, 8) == 0
 }
 
@@ -509,4 +509,43 @@ test "tools: strip and verify templates" {
     assert why.starts_with("Value for leaf=0x7, subleaf=0x0, flags=0b1, register=ebx mismatched.") && why.ends_with(" ^")
     try { fc.tools.verify(sample_template("0b1", "0x10")?, sample_template("0b1", "0x11")?)? } catch { fc.sys.Error { what } => { why = what } }
     assert why == "index=0x10 not found in CPU configuration."
+}
+
+test "the ARM clock counts from what the guest sets" {
+    let r = fc.legacy.Rtc {}
+    assert r.read(0, 1000) == 1000
+    r.write(8, 5000, 1000)
+    assert r.read(0, 1000) == 5000 && r.read(0, 1007) == 5007
+    assert r.read(0xfe0, 0) == 0x31
+}
+
+test "the ARM power button interrupts on its edges" {
+    let g = fc.legacy.Gpio {}
+    // Both edges of the button's pin, not masked.
+    assert !g.write(0x408, 1) && !g.write(0x410, 1)
+    assert g.press() == .Some(true)
+    assert g.read(0x418) == (1, false)
+    assert !g.write(0x41c, 1) && g.pending() == 0
+    // The guest's look releases the button, which is an edge too.
+    assert g.read(0x4) == (1, true)
+    assert g.read(0x4) == (0, false)
+    let _ = g.write(0x400, 1)
+    assert g.press() is .None
+}
+
+test "caches of an ARM host" {
+    assert fc.fdt.mask_size("00000000,0000001f") == 5
+    assert fc.fdt.cache_size("48K")? == 49152 && fc.fdt.cache_size("2M")? == 2097152
+    assert fc.fdt.cache_levels([]) == 0
+    let list: Vec<fc.fdt.Cache> = [
+        fc.fdt.Cache { level: 1, kind: "Data" }, fc.fdt.Cache { level: 1, kind: "Instruction" },
+        fc.fdt.Cache { level: 2, kind: "Unified" },
+    ]
+    assert fc.fdt.cache_levels(list) == (2 << 24) | (4 << 3) | 3
+}
+
+test "the V1N1 template is for a Neoverse V1" {
+    let refused = false
+    try { let _ = fc.template.named_arm("V1N1", 0x414fd0b1)? } catch { fc.sys.Error { .. } => refused = true }
+    assert refused
 }

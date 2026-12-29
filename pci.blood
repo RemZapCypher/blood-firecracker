@@ -41,9 +41,9 @@ const CLEARABLE: u16 = 0x11f
 /// Active, 2.5 GT/s, one lane.
 const LINK_UP: u16 = 0x2011
 
-/// An interrupt to send: a write of `data` to `addr`.
+/// An interrupt to send: a write of `data` to `addr`, by the device at bus and device number `device`.
 @derive(Copy, Eq, Show)
-pub struct Message { addr: u64, data: u32 }
+pub struct Message { addr: u64, data: u32, device: u32 = 0 }
 
 pub struct Function {
     bus: u8, dev: u8,
@@ -183,7 +183,7 @@ pub fn new() -> Root { Root { host: function(0, 0, 0x0d578086, 0x06000000, 0, 0)
 fn Function.is_open(f: Function, v: u64) -> bool { f.regs[f.msix / 4] >> 30 == 2 && f.table[v * 4 + 3] & 1 == 0 }
 
 fn Function.message(f: Function, v: u64) -> Message {
-    Message { addr: f.table[v * 4].to_u64() | (f.table[v * 4 + 1].to_u64() << 32), data: f.table[v * 4 + 2] }
+    Message { addr: f.table[v * 4].to_u64() | (f.table[v * 4 + 1].to_u64() << 32), data: f.table[v * 4 + 2], device: (f.bus.to_u32() << 8) | (f.dev.to_u32() << 3) }
 }
 
 /// Sends `vector`, or remembers it until it is unmasked.
@@ -292,7 +292,7 @@ fn Function.bar(f: Function) -> u64 { (f.regs[BAR0] & 0xfffffff0).to_u64() | (f.
 
 /// Whether `size` bytes at `base` are in the devices' window and clear of every BAR but `mine`.
 fn Root.is_free(r: Root, base: u64, size: u64, mine: Option<Place>) -> bool {
-    if base < fc.layout.MMIO_DEVICES_START || base >= fc.layout.PCI_MMCONFIG_START || base + size > fc.layout.PCI_MMCONFIG_START { return false }
+    if base < fc.layout.devices_start() || base >= fc.layout.mmconfig_start() || base + size > fc.layout.mmconfig_start() { return false }
     for i in 0..r.ends.len() {
         let own = mine is .Some(p) && p == Place.End(i)
         if !own && base < r.ends[i].base + r.ends[i].size && r.ends[i].base < base + size { return false }
@@ -334,13 +334,13 @@ fn Root.allocate(r: Root, size: u64, from: u64, to: u64) -> u64 fails { fc.sys.E
 
 /// Puts a virtio device on the root bus.
 pub fn Root.attach(mut r: Root, device_type: u32, queues: u64) fails { fc.sys.Error } {
-    let base = r.allocate(BAR_SIZE, fc.layout.MMIO_DEVICES_START, fc.layout.PCI_MMCONFIG_START)?
+    let base = r.allocate(BAR_SIZE, fc.layout.devices_start(), fc.layout.mmconfig_start())?
     r.ends.push(endpoint(0, (r.ends.len() + r.ports.len() + 1).to_u8(), device_type, queues, base))
 }
 
 pub fn Root.add_ports(mut r: Root, count: u64) fails { fc.sys.Error } {
     for i in 0..count {
-        let base = r.allocate(PORT_BAR_SIZE, fc.layout.MMIO_DEVICES_START, fc.layout.PCI_MMCONFIG_START)?
+        let base = r.allocate(PORT_BAR_SIZE, fc.layout.devices_start(), fc.layout.mmconfig_start())?
         r.ports.push(port((r.ends.len() + i + 1).to_u8(), (i + 1).to_u8(), base))
     }
 }
@@ -364,7 +364,7 @@ pub fn Root.plug(mut r: Root, i: u64, device_type: u32, queues: u64) fails { fc.
     let from = (window & 0xfff0).to_u64() << 16
     let to = ((window & 0xfff00000).to_u64() | 0xfffff) + 1
     // Before the guest has given the port a window, any place will do: the guest then moves the BAR.
-    let base = if from < to { r.allocate(BAR_SIZE, from, to)? } else { r.allocate(BAR_SIZE, fc.layout.MMIO_DEVICES_START, fc.layout.PCI_MMCONFIG_START)? }
+    let base = if from < to { r.allocate(BAR_SIZE, from, to)? } else { r.allocate(BAR_SIZE, fc.layout.devices_start(), fc.layout.mmconfig_start())? }
     r.ends.push(endpoint((i + 1).to_u8(), 0, device_type, queues, base))
     r.ports[i].link |= LINK_UP
     r.ports[i].status |= PRESENT
@@ -437,7 +437,7 @@ pub fn Function.restore(mut f: Function, mut r: fc.state.Reader) fails { fc.sys.
     f.pending = r.u64()?
     f.config_vector = r.u32()?.to_u16()
     for i in 0..f.vectors.len() { f.vectors[i] = r.u32()?.to_u16() }
-    if f.base < fc.layout.MMIO_DEVICES_START || f.base >= fc.layout.PCI_MMCONFIG_START || f.base % f.size != 0 { fail fc.sys.Error { what: "invalid snapshot: a PCI device has a bad address" } }
+    if f.base < fc.layout.devices_start() || f.base >= fc.layout.mmconfig_start() || f.base % f.size != 0 { fail fc.sys.Error { what: "invalid snapshot: a PCI device has a bad address" } }
 }
 
 pub fn Port.save(p: Port, mut out: Vec<u8>) {

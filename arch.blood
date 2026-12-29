@@ -1,0 +1,7 @@
+/// Which CPU this program runs on. Everything here is built for both, and chooses as it runs.
+namespace fc.arch
+
+pub fn is_arm() -> bool { std.os.host_cpu() == .Aarch64 }
+
+/// `x86` on x86_64 and `arm` on aarch64.
+pub fn pick<T: Copy>(x86: T, arm: T) -> T { if is_arm() { arm } else { x86 } }

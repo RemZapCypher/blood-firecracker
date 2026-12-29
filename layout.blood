@@ -1,4 +1,5 @@
-/// The x86_64 guest physical memory map, from `arch/x86_64/layout.rs`.
+/// The guest physical memory map, from `arch/{x86_64,aarch64}/layout.rs`. Constants without a mark are
+/// for x86_64, or the same for both; a function answers for the CPU it runs on.
 namespace fc.layout
 
 pub const PVH_INFO_START: u64 = 0x6000
@@ -14,18 +15,12 @@ pub const CMDLINE_START: u64 = 0x20000
 pub const CMDLINE_MAX_SIZE: u64 = 2048
 /// Tables the VMM builds (MP table, ACPI) go here, in memory the guest is told is reserved.
 pub const SYSTEM_MEM_START: u64 = 0x9fc00
-/// The last pages of that memory, clear of the tables.
-pub const VMCLOCK_ADDR: u64 = 0xde000
-pub const VMGENID_ADDR: u64 = 0xdfff0
 pub const RSDP_ADDR: u64 = 0xe0000
 pub const SYSTEM_MEM_SIZE: u64 = 0x40400
 pub const HIMEM_START: u64 = 0x100000
 pub const MMIO32_MEM_START: u64 = 0xc0000000
 pub const MMIO32_MEM_SIZE: u64 = 0x40000000
-/// The first virtio device; the page below it belongs to the boot timer.
-pub const MMIO_DEVICES_START: u64 = 0xc0001000
 pub const MMIO_LEN: u64 = 0x1000
-pub const PCI_MMCONFIG_START: u64 = 0xeec00000
 pub const PCI_MMCONFIG_SIZE: u64 = 0x10000000
 pub const IOAPIC_ADDR: u64 = 0xfec00000
 pub const APIC_ADDR: u64 = 0xfee00000
@@ -35,21 +30,50 @@ pub const MMIO64_MEM_START: u64 = 0x4000000000
 /// Hotplug memory and pmem devices go here.
 pub const PAST_MMIO64: u64 = 0x8000000000
 pub const PAST_MMIO64_END: u64 = 0x10000000000
-pub const GSI_KBD: u32 = 1
-pub const GSI_COM1: u32 = 4
+/// The first virtio device's interrupt line. Those below belong to the devices every machine has.
 pub const GSI_LEGACY_START: u32 = 5
-/// The last two interrupt lines belong to the VM generation ID and the VM clock.
-pub const GSI_VMGENID: u32 = 22
-pub const GSI_VMCLOCK: u32 = 23
 pub const GSI_LEGACY_END: u32 = 23
+
+// aarch64: devices are below RAM, whose first 2 MiB the guest is told nothing about.
+pub const ARM_MMIO_START: u64 = 0x40000000
+pub const ARM_RTC: u64 = 0x40001000
+pub const ARM_UART: u64 = 0x40002000
+pub const ARM_GPIO: u64 = 0x40003000
+pub const ARM_RAM_START: u64 = 0x80000000
+pub const ARM_SYSTEM_SIZE: u64 = 0x200000
+pub const ARM_FDT_MAX_SIZE: u64 = 0x200000
+/// Where each vCPU has 64 bytes to read how much time the host stole from it.
+pub const ARM_STEAL_TIME: u64 = 0x801fd000
+pub const ARM_GSI_COUNT: u32 = 96
+
+/// The boot timer, in the first page of device memory.
+pub fn boot_timer() -> u64 { fc.arch.pick(MMIO32_MEM_START, ARM_MMIO_START) }
+/// The first virtio device; the pages below it belong to the devices every machine has.
+pub fn devices_start() -> u64 { fc.arch.pick(0xc0001000, 0x40004000) }
+pub fn mmconfig_start() -> u64 { fc.arch.pick(0xeec00000, 0x70000000) }
+/// The last pages of the memory the guest is told is reserved, clear of the tables.
+pub fn vmclock_addr() -> u64 { fc.arch.pick(0xde000, 0x801fe000) }
+pub fn vmgenid_addr() -> u64 { fc.arch.pick(0xdfff0, 0x801ffff0) }
+/// Interrupt lines: the keyboard controller's or the power button's, the serial port's, the VM
+/// generation ID's and the VM clock's.
+pub fn gsi_button() -> u32 { fc.arch.pick(1, 2) }
+pub fn gsi_uart() -> u32 { fc.arch.pick(4, 0) }
+pub fn gsi_vmgenid() -> u32 { fc.arch.pick(22, 3) }
+pub fn gsi_vmclock() -> u32 { fc.arch.pick(23, 4) }
 
 @derive(Copy, Eq, Show)
 pub struct Range { start: u64, size: u64 }
 
 /// Where `size` bytes of guest RAM go: below the 32-bit MMIO gap, then above it, then above the
-/// 64-bit MMIO gap.
+/// 64-bit MMIO gap. On aarch64 the 32-bit devices are below it all.
 pub fn memory_regions(size: u64) -> Vec<Range> {
     let out: Vec<Range> = []
+    if fc.arch.is_arm() {
+        let first = std.num.min(size, MMIO64_MEM_START - ARM_RAM_START)
+        out.push(Range { start: ARM_RAM_START, size: first })
+        if size > first { out.push(Range { start: PAST_MMIO64_END, size: size - first }) }
+        return out
+    }
     let left = size
     let low = std.num.min(left, MMIO32_MEM_START)
     out.push(Range { start: 0, size: low })

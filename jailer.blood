@@ -41,14 +41,11 @@ const NEW_NET: i32 = 0x40000000
 const NEW_PIDS: u64 = 0x20000000
 const BIND: u64 = 0x5000 // MS_BIND | MS_REC
 const SLAVE: u64 = 0x84000 // MS_SLAVE | MS_REC
-const SYS_CLONE: i64 = 56
-const SYS_PIVOT_ROOT: i64 = 155
 const SYS_OPEN_TREE: i64 = 428
 const SYS_MOVE_MOUNT: i64 = 429
 const SYS_CLOSE_RANGE: i64 = 436
 const O_WRONLY: i32 = 1
 const O_EXCL: i32 = 128
-const O_NOFOLLOW: i32 = 0x20000
 
 struct Cgroup { version: u64, parent: Option<str>, values: Vec<(str, str)> }
 
@@ -168,7 +165,7 @@ fn base_name(path: str) -> str { let p = std.text.split(path, "/"); p[p.len() - 
 fn copy_program(from: str, to: str, uid: u32, gid: u32) needs { Host, fc.sys.Sys, std.sys.Fs, std.Unsafe } fails { fc.sys.Error } {
     let src = fc.sys.open(from, fc.sys.O_RDONLY)?
     let size = fc.sys.file_size(src)?
-    let dst = fc.sys.open(to, O_WRONLY | fc.sys.O_CREAT | O_NOFOLLOW)?
+    let dst = fc.sys.open(to, O_WRONLY | fc.sys.O_CREAT | fc.sys.no_follow())?
     let links = try { std.sys.Fs.stat(to)?.nlink } catch { std.sys.IoError { .. } => fail fc.sys.Error { what: "cannot inspect $to" } }
     if links > 1 { fail fc.sys.Error { what: "$to must not be a hard link" } }
     let _ = step("cannot change the owner of $to", try Host.fchown(dst, uid, gid))?
@@ -287,7 +284,7 @@ fn enter(root: str, mut devs: Vec<Device>) needs { Host, fc.sys.Sys, std.Unsafe 
     let _ = step("cannot enter the jail", try Host.chdir(dir))?
     let old = c_str("old_root")?
     let _ = step("cannot create old_root", try Host.mkdir(old, 0o600))?
-    let _ = long_step("cannot change the root directory", try fc.sys.Sys.syscall(SYS_PIVOT_ROOT, c_str(".")?, old, 0, 0, 0))?
+    let _ = long_step("cannot change the root directory", try fc.sys.Sys.syscall(fc.arch.pick(155, 41), c_str(".")?, old, 0, 0, 0))?
     let _ = step("cannot enter the new root", try Host.chdir(top))?
     let _ = step("cannot detach the old root", try Host.umount2(old, 2))?
     let _ = step("cannot remove old_root", try Host.rmdir(old))?
@@ -315,6 +312,23 @@ fn own_dir(path: str, uid: u32, gid: u32) needs { Host, fc.sys.Sys, std.sys.Fs, 
     let _ = step("cannot change the owner of $path", try Host.chown(p, uid, gid))?
 }
 
+/// Copies what the VMM reads about the host's CPU on aarch64, which the jail would hide: its caches, for
+/// the guest's device tree, and its model, for CPU templates.
+fn copy_cpu_files(root: str, uid: u32, gid: u32) needs { Host, fc.sys.Sys, std.sys.Fs, std.Unsafe } fails { fc.sys.Error } {
+    let cpu = "/sys/devices/system/cpu/cpu0"
+    let files: Vec<(str, str)> = [("$cpu/regs/identification", "midr_el1")]
+    for i in 0..8 {
+        if (std.sys.Fs.read_text("$cpu/cache/index$i/level") ?? "") == "" { break }
+        for name in ["size", "level", "type", "shared_cpu_map", "coherency_line_size", "number_of_sets"] { files.push(("$cpu/cache/index$i", name.clone())) }
+    }
+    for (dir, name) in files {
+        let text = std.sys.Fs.read_text("$dir/$name") ?? { if name == "midr_el1" { fail fc.sys.Error { what: "cannot read $dir/$name" } }; continue }
+        make_dirs("$root$dir")?
+        write_text("$root$dir/$name", text, fc.sys.O_CREAT | fc.sys.O_TRUNC)?
+        let _ = step("cannot change the owner of $root$dir/$name", try Host.chown(c_str("$root$dir/$name")?, uid, gid))?
+    }
+}
+
 /// Leaves the parent behind: only the child of this call returns from it.
 fn leave_parent() needs { Host, fc.sys.Sys } fails { fc.sys.Error } {
     if step("cannot fork", try Host.split())? != 0 { fc.sys.Sys.exit_now(0) }
@@ -333,6 +347,7 @@ fn jail(o: Options) needs { Host, fc.sys.Sys, std.sys.Fs, std.Unsafe } fails { f
     let root = "${real_path(o.base)?}/$name/${o.id}/root"
     make_dirs(root)?
     copy_program(program, "$root/$name", uid, gid)?
+    if fc.arch.is_arm() { copy_cpu_files(root, uid, gid)? }
     if o.netns is .Some(path) {
         let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
         let _ = step("cannot join network namespace $path", try Host.setns(fd, NEW_NET))?
@@ -362,7 +377,7 @@ fn jail(o: Options) needs { Host, fc.sys.Sys, std.sys.Fs, std.Unsafe } fails { f
     if o.new_pids {
         // The child is process 1 of its namespace, so the kernel ends the rest with it.
         let leads = !o.daemonize && (Host.getsid(0) ?? -1) == fc.sys.Sys.getpid()
-        let pid = long_step("cannot create a PID namespace", try fc.sys.Sys.syscall(SYS_CLONE, NEW_PIDS | 17, 0, 0, 0, 0))?
+        let pid = long_step("cannot create a PID namespace", try fc.sys.Sys.syscall(fc.arch.pick(56, 220), NEW_PIDS | 17, 0, 0, 0, 0))?
         if pid != 0 {
             write_text("/$name.pid", "$pid", fc.sys.O_CREAT | O_EXCL)?
             fc.sys.Sys.exit_now(0)

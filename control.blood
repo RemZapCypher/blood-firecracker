@@ -237,9 +237,17 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
                 if a == "InstanceStart" { return fc.http.fault(PRE_BOOT_ONLY) }
                 if a == "FlushMetrics" { c.metrics.flush(vm, std.perf.now_ns()); return fc.http.ok() }
                 if a != "SendCtrlAltDel" { return fc.http.fault("action $a is unknown or not supported yet") }
+                if fc.arch.is_arm() {
+                    // The power button, which every guest understands.
+                    let .Some(irq) = vm.devices.with { mut d => d.gpio.press() } else {
+                        return fc.http.fault("Internal VMM error: the guest made the power button's GPIO line an output")
+                    }
+                    if irq { fc.kvm.pulse(vm.fd, fc.layout.gsi_button()) }
+                    return fc.http.ok()
+                }
                 let queued = vm.devices.with { mut d => d.keyboard.ctrl_alt_del() }
                 if !queued { return fc.http.fault("Internal VMM error: the keyboard buffer is full") }
-                fc.kvm.pulse(vm.fd, fc.layout.GSI_KBD)
+                fc.kvm.pulse(vm.fd, fc.layout.gsi_button())
             },
             "PUT snapshot" => {
                 if id != "create" { return fc.http.fault(PRE_BOOT_ONLY) }
@@ -604,6 +612,6 @@ fn feed_console(vm: fc.vmm.Vm, buf: fc.sys.Raw, room: u64) -> bool needs { fc.sy
     if got <= 0 { return false }
     let data = buf.sub(0, got.to_u64()).to_vec()
     let irq = vm.devices.with { mut d => d.uart.receive(data) }
-    if irq { fc.kvm.pulse(vm.fd, fc.layout.GSI_COM1) }
+    if irq { fc.kvm.pulse(vm.fd, fc.layout.gsi_uart()) }
     true
 }
