@@ -11,6 +11,9 @@ pub struct GuestMemory {
     dirty: Option<fc.sys.Raw> = .None,
     /// Untouched pages read from a snapshot file, so a discarded page must be mapped anew.
     from_file: bool = false,
+    /// All of it, region after region, in a file other processes can map.
+    memfd: Option<i32> = .None,
+    page_size: u64 = 4096,
 }
 
 /// The guest named memory it does not have.
@@ -18,6 +21,14 @@ pub struct GuestMemory {
 pub struct BadAddress { gpa: u64, len: u64 }
 
 const PAGE: u64 = 4096
+const HUGE_PAGE: u64 = 2097152
+/// `MAP_HUGETLB | MAP_HUGE_2MB`
+const HUGE_FLAGS: i32 = 0x54040000
+/// `MAP_PRIVATE | MAP_ANONYMOUS`: a pool without enough huge pages fails here, not in the guest.
+const RESERVED: i32 = 0x22
+const MAP_FIXED: i32 = 16
+const MEMFD_CREATE: i64 = 319
+const FCNTL: i64 = 72
 /// `MAP_PRIVATE | MAP_NORESERVE`
 const FILE_FLAGS: i32 = 0x4002
 
@@ -25,26 +36,59 @@ fn new_bitmap(size: u64, track: bool) -> Option<fc.sys.Raw> needs { fc.sys.Sys }
     if track { .Some(fc.sys.alloc((size / PAGE + 63) / 64 * 8 + PAGE)?) } else { .None }
 }
 
-pub fn GuestMemory.allocate(size: u64, track: bool) -> GuestMemory needs { fc.sys.Sys } fails { fc.sys.Error } {
+/// Maps `len` bytes at an address that huge pages can use.
+fn map(len: u64, flags: i32, fd: i32, off: u64, huge: str, what: str) -> fc.sys.Raw needs { fc.sys.Sys } fails { fc.sys.Error } {
+    // Room to align in, left inaccessible around the mapping.
+    let room = fc.sys.Sys.mmap(0, len + HUGE_PAGE, 0, fc.sys.MAP_ANON, -1, 0)
+    if room == std.u64.MAX { fail fc.sys.Error { what: "cannot reserve $len bytes of address space" } }
+    let at = (room + HUGE_PAGE - 1) / HUGE_PAGE * HUGE_PAGE
+    let addr = fc.sys.Sys.mmap(at, len, fc.sys.PROT_RW, flags | MAP_FIXED, fd, off.to_i64())
+    if addr == std.u64.MAX { fail fc.sys.Error { what: "cannot map $what" } }
+    if huge == "Transparent" { let _ = fc.sys.Sys.madvise(addr, len, 14) ?? -1 }
+    fc.sys.Raw { addr, len }
+}
+
+/// A file of guest memory that lives in memory, and whose size nobody can change.
+fn new_memfd(size: u64, huge: str) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let name = fc.sys.alloc(PAGE)?
+    defer { let _ = fc.sys.Sys.munmap(name.addr, name.len) ?? -1 }
+    name.put_bytes(0, std.bytes.of_str("guest_mem"))
+    // Close on exec, allow sealing; and for huge pages MFD_HUGETLB | MFD_HUGE_2MB.
+    let flags: u64 = 3 | (if huge == "2M" { 0x54000004 } else { 0 })
+    let fd = (fc.sys.Sys.syscall(MEMFD_CREATE, name.addr, flags, 0, 0, 0) ?? -1).to_i32()
+    if fd < 0 { fail fc.sys.Error { what: "cannot create a memfd for guest memory" } }
+    if (fc.sys.Sys.ftruncate(fd, size.to_i64()) ?? -1) != 0 { fail fc.sys.Error { what: "cannot size the memfd for guest memory" } }
+    // F_ADD_SEALS: no shrinking, no growing, no more seals.
+    if (fc.sys.Sys.syscall(FCNTL, fd.to_u64(), 1033, 7, 0, 0) ?? -1) != 0 { fail fc.sys.Error { what: "cannot seal the memfd for guest memory" } }
+    fd
+}
+
+/// Fresh memory on `huge` pages (`None`, `Transparent` or `2M`), in a memfd if it is to be `shared`.
+pub fn GuestMemory.allocate(size: u64, track: bool, huge: str, shared: bool) -> GuestMemory needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let fd: Option<i32> = .None
+    if shared { fd = .Some(new_memfd(size, huge)?) }
+    let extra = if huge == "2M" { HUGE_FLAGS } else { 0 }
     let regions: Vec<Region> = []
+    let at: u64 = 0
     for r in fc.layout.memory_regions(size) {
-        regions.push(Region { gpa: r.start, host: fc.sys.alloc(r.size)? })
+        let host = if fd is .Some(f) { map(r.size, fc.sys.MAP_SHARED | extra, f, at, huge, "the shared guest memory")? }
+            else { map(r.size, if huge == "2M" { RESERVED | extra } else { fc.sys.MAP_ANON }, -1, 0, huge, "guest memory")? }
+        regions.push(Region { gpa: r.start, host })
+        at += r.size
     }
-    GuestMemory { regions, dirty: new_bitmap(size, track)? }
+    GuestMemory { regions, dirty: new_bitmap(size, track)?, memfd: fd, page_size: if huge == "2M" { HUGE_PAGE } else { PAGE } }
 }
 
 /// Maps a snapshot's memory file. Pages are read as the guest touches them, and its writes stay
 /// out of the file.
-pub fn GuestMemory.from_snapshot(size: u64, path: str, track: bool) -> GuestMemory needs { fc.sys.Sys } fails { fc.sys.Error } {
+pub fn GuestMemory.from_snapshot(size: u64, path: str, track: bool, huge: str) -> GuestMemory needs { fc.sys.Sys } fails { fc.sys.Error } {
     let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
     defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
     if fc.sys.file_size(fd)? < size { fail fc.sys.Error { what: "memory file $path is smaller than the guest's memory" } }
     let regions: Vec<Region> = []
     let at: u64 = 0
     for r in fc.layout.memory_regions(size) {
-        let addr = fc.sys.Sys.mmap(0, r.size, fc.sys.PROT_RW, FILE_FLAGS, fd, at.to_i64())
-        if addr == std.u64.MAX { fail fc.sys.Error { what: "cannot map memory file $path" } }
-        regions.push(Region { gpa: r.start, host: fc.sys.Raw { addr, len: r.size } })
+        regions.push(Region { gpa: r.start, host: map(r.size, FILE_FLAGS, fd, at, huge, "memory file $path")? })
         at += r.size
     }
     GuestMemory { regions, dirty: new_bitmap(size, track)?, from_file: true }
@@ -82,7 +126,10 @@ pub fn GuestMemory.discard(m: GuestMemory, gpa: u64, len: u64) needs { fc.sys.Sy
     if m.from_file {
         // MADV_DONTNEED would bring back the snapshot's contents.
         let _ = fc.sys.Sys.mmap(w.addr, w.len, fc.sys.PROT_RW, fc.sys.MAP_ANON | 16, -1, 0)
-    } else { let _ = fc.sys.Sys.madvise(w.addr, w.len, 4) ?? -1 }
+    } else {
+        // MADV_REMOVE frees the pages of a shared file, MADV_DONTNEED private ones.
+        let _ = fc.sys.Sys.madvise(w.addr, w.len, if m.memfd is .Some(_) { 9 } else { 4 }) ?? -1
+    }
 }
 
 pub fn GuestMemory.write(m: GuestMemory, gpa: u64, src: [u8]) needs { std.Unsafe } fails { BadAddress } {
@@ -158,17 +205,27 @@ pub fn GuestMemory.share_faults(m: GuestMemory, path: str) needs { fc.sys.Sys, s
     buf.put64(0, 0xaa)
     buf.put64(8, 8) // UFFD_FEATURE_EVENT_REMOVE
     let _ = fc.sys.ioctl(uffd, 0xc018aa3f, buf.addr, "cannot set up the userfaultfd")?
-    let parts: Vec<str> = []
-    let offset: u64 = 0
     for r in m.regions {
         buf.put64(0, r.host.addr)
         buf.put64(8, r.host.len)
         buf.put64(16, 1) // missing pages
         buf.put64(24, 0)
         let _ = fc.sys.ioctl(uffd, 0xc020aa00, buf.addr, "cannot register guest memory")?
-        parts.push("{\"base_host_virt_addr\":${r.host.addr},\"size\":${r.host.len},\"offset\":$offset,\"page_size\":4096,\"page_size_kib\":4096}")
+    }
+    m.hand_over(path, [uffd])?
+}
+
+/// Sends whoever listens at `path` a description of the regions, `first`, and the memfd if there is one.
+pub fn GuestMemory.hand_over(m: GuestMemory, path: str, first: Vec<i32>) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let fds = first.clone()
+    if m.memfd is .Some(fd) { fds.push(fd) }
+    let parts: Vec<str> = []
+    let offset: u64 = 0
+    for r in m.regions {
+        parts.push("{\"base_host_virt_addr\":${r.host.addr},\"size\":${r.host.len},\"offset\":$offset,\"page_size\":${m.page_size},\"page_size_kib\":${m.page_size}}")
         offset += r.host.len
     }
+    let buf = fc.sys.alloc(16384)?
     // The connection stays open for as long as this process lives.
     let sock = fc.sys.unix_connect(path)?
     let text = "[${std.text.join(parts, ",")}]"
@@ -180,15 +237,16 @@ pub fn GuestMemory.share_faults(m: GuestMemory, path: str) needs { fc.sys.Sys, s
     buf.put64(16, buf.addr + 64)
     buf.put64(24, 1)
     buf.put64(32, buf.addr + 96)
-    buf.put64(40, 24)
+    let control = 16 + fds.len() * 4
+    buf.put64(40, (control + 7) / 8 * 8)
     buf.put64(48, 0)
     buf.put64(64, buf.addr + 4096)
     buf.put64(72, len)
-    buf.put64(96, 20)
+    buf.put64(96, control)
     buf.put32(104, 1)
     buf.put32(108, 1)
-    buf.put32(112, uffd.to_u32())
+    for i in 0..fds.len() { buf.put32(112 + i * 4, fds[i].to_u32()) }
     if (fc.sys.Sys.sendmsg(sock, buf.addr, 0x4000) ?? -1) != len.to_i64() {
-        fail fc.sys.Error { what: "cannot reach the page fault handler at $path" }
+        fail fc.sys.Error { what: "cannot reach the memory backend at $path" }
     }
 }

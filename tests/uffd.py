@@ -17,7 +17,7 @@ listener = socket.socket(socket.AF_UNIX)
 listener.bind(sys.argv[1])
 listener.listen(1)
 peer, _ = listener.accept()
-message, fds, _, _ = socket.recv_fds(peer, 65536, 1)
+message, fds, _, _ = socket.recv_fds(peer, 65536, 2)
 regions, uffd = json.loads(message), fds[0]
 os.set_blocking(uffd, True)
 with open(sys.argv[2], "rb") as f:

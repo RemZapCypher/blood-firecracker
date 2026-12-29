@@ -50,10 +50,14 @@ pub struct Vm {
     log: fc.log.Log = fc.log.Log {}, boot_timer: Option<(u64, u64)> = .None,
 }
 
-pub fn setup_vm(kvm: i32) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+/// Creates a VM on a host that has every required capability; `caps` adds to them, or drops some.
+pub fn setup_vm(kvm: i32, caps: Vec<(u32, bool)>) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let version = fc.sys.ioctl(kvm, fc.kvm.GET_API_VERSION, 0, "cannot read the KVM version")?
     if version != fc.kvm.API_VERSION { fail fc.sys.Error { what: "unsupported KVM API version $version" } }
-    for cap in fc.kvm.REQUIRED_CAPS {
+    let required: Vec<u64> = []
+    for cap in fc.kvm.REQUIRED_CAPS { if !caps.contains((cap.to_u32(), false)) { required.push(cap) } }
+    for (cap, wanted) in caps { if wanted { required.push(cap.to_u64()) } }
+    for cap in required {
         if fc.sys.ioctl(kvm, fc.kvm.CHECK_EXTENSION, cap, "cannot query KVM")? == 0 {
             fail fc.sys.Error { what: "KVM lacks required capability $cap" }
         }
@@ -135,8 +139,11 @@ pub fn new_devices(c: fc.config.Config) -> Devices needs { fc.sys.Sys, std.Unsaf
 pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
     if c.kernel == "" { fail fc.sys.Error { what: "Cannot start microvm without kernel configuration." } }
     let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
-    let vm = setup_vm(kvm)?
-    let m = fc.mem.GuestMemory.allocate(c.mem_mib << 20, c.track_dirty)?
+    let offered = fc.cpuid.supported(kvm)?
+    let template = c.template(offered)?
+    let cpuid = fc.cpuid.templated(offered, template)?
+    let vm = setup_vm(kvm, template.caps)?
+    let m = fc.mem.GuestMemory.allocate(c.mem_mib << 20, c.track_dirty, c.huge_pages, c.mem_backend is .Some(_))?
     attach_memory(vm, m)?
 
     let kernel = fc.loader.load(m, c.kernel)?
@@ -154,12 +161,12 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
         fc.mem.BadAddress { .. } => fail fc.sys.Error { what: "guest memory is too small for the firmware tables" },
     }
 
-    let host_cpuid = fc.cpuid.supported(kvm)?
     let vcpus = new_vcpus(kvm, vm, c.vcpus)?
-    for v in vcpus {
-        fc.cpu.configure(v.fd, kernel.entry, fc.cpuid.normalize(host_cpuid, v.index, c.vcpus.to_u32(), c.smt))?
-    }
+    for v in vcpus { fc.cpu.set_cpuid(v.fd, fc.cpuid.normalize(cpuid, v.index, c.vcpus.to_u32(), c.smt))? }
+    let msrs = fc.cpu.templated_msrs(vcpus[0].fd, template)?
+    for v in vcpus { fc.cpu.configure(v.fd, kernel.entry, msrs)? }
     start_generation(m)?
+    if c.mem_backend is .Some((_, path)) { m.hand_over(path, [])? }
     assemble(kvm, vm, move m, move vcpus, move devices, false)?
 }
 

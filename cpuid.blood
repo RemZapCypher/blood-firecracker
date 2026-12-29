@@ -1,6 +1,5 @@
 /// The CPUID the guest sees: what KVM supports, adjusted for topology and for features a microVM
-/// hides, from `cpu_config/x86_64/cpuid`. The Intel path is ported; on other vendors only the
-/// common part applies.
+/// hides, from `cpu_config/x86_64/cpuid`.
 namespace fc.cpuid
 
 /// `struct kvm_cpuid_entry2` without its padding.
@@ -58,7 +57,7 @@ pub fn next_power_of_two(n: u32) -> u32 {
     p
 }
 
-fn find(leaves: Vec<Leaf>, function: u32, index: u32) -> Option<u64> {
+pub fn find(leaves: Vec<Leaf>, function: u32, index: u32) -> Option<u64> {
     for i in 0..leaves.len() {
         if leaves[i].function == function && leaves[i].index == index { return .Some(i) }
     }
@@ -70,20 +69,41 @@ fn is_intel(leaves: Vec<Leaf>) -> bool {
     if find(leaves, 0, 0) is .Some(i) { leaves[i].ebx == 0x756e6547 } else { false }
 }
 
+fn is_amd(leaves: Vec<Leaf>) -> bool {
+    if find(leaves, 0, 0) is .Some(i) { leaves[i].ebx == 0x68747541 } else { false }
+}
+
+/// What KVM offers, as `t` changes it. Nested virtualization is off unless the template turns it on.
+pub fn templated(host: Vec<Leaf>, t: fc.template.Template) -> Vec<Leaf> fails { fc.sys.Error } {
+    let out = host.clone()
+    if find(out, 1, 0) is .Some(i) { out[i].ecx = set_bit(out[i].ecx, 5, false) }
+    if find(out, 0x80000001, 0) is .Some(i) { out[i].ecx = set_bit(out[i].ecx, 2, false) }
+    t.apply(mut out)?
+    // A template may not change the vendor.
+    if find(host, 0, 0) is .Some(i) {
+        if find(out, 0, 0) is .Some(o) { out[o] = Leaf { ebx: host[i].ebx, ecx: host[i].ecx, edx: host[i].edx, ..out[o] } }
+    }
+    out
+}
+
 /// The CPUID for vCPU `cpu` of `count`, with `smt` pairing hyperthreads.
 pub fn normalize(host: Vec<Leaf>, cpu: u32, count: u32, smt: bool) -> Vec<Leaf> {
     let intel = is_intel(host)
+    let amd = is_amd(host)
+    let svm = if find(host, 0x80000001, 0) is .Some(i) { host[i].ecx >> 2 & 1 == 1 } else { false }
     let bits: u32 = if smt && count > 1 { 1 } else { 0 }
     let per_core = 1u32 << bits
     let out: Vec<Leaf> = []
     for l in host {
         // Topology leaves are rebuilt below.
         if l.function == 0xb || l.function == 0x1f { continue }
-        out.push(leaf_for(l, intel, cpu, count, per_core))
+        let o = leaf_for(l, intel, cpu, count, per_core)
+        out.push(if amd { amd_leaf(o, svm, cpu, count, per_core) } else { o })
     }
     push_topology(mut out, 0xb, cpu, count, bits)
     if find(host, 0x1f, 0) is .Some(_) { push_topology(mut out, 0x1f, cpu, count, bits) }
-    if intel { set_brand(mut out) }
+    if intel { set_brand(mut out, "Intel(R) Xeon(R) Processor") }
+    if amd { set_brand(mut out, "AMD EPYC") }
     out
 }
 
@@ -94,13 +114,11 @@ fn leaf_for(l: Leaf, intel: bool, cpu: u32, count: u32, per_core: u32) -> Leaf {
         o.ebx = set_range(o.ebx, 8, 15, 8)
         o.ebx = set_range(o.ebx, 16, 23, next_power_of_two(count))
         o.ebx = set_range(o.ebx, 24, 31, cpu)
-        o.ecx = set_bit(o.ecx, 5, false) // VMX
         o.ecx = set_bit(o.ecx, 15, false) // PDCM
         o.ecx = set_bit(o.ecx, 24, true) // TSC deadline timer
         o.ecx = set_bit(o.ecx, 31, true) // hypervisor present
         o.edx = set_bit(o.edx, 28, count > 1) // HTT
     }
-    if o.function == 0x80000001 { o.ecx = set_bit(o.ecx, 2, false) } // SVM
     if o.function == 0x80000006 { o.edx = set_range(o.edx, 16, 17, 0) }
     if !intel { return o }
     if o.function == 4 && (o.eax | o.ebx | o.ecx | o.edx) != 0 {
@@ -122,6 +140,36 @@ fn leaf_for(l: Leaf, intel: bool, cpu: u32, count: u32, per_core: u32) -> Leaf {
     o
 }
 
+/// AMD's own leaves. KVM passes the host's cache topology through.
+fn amd_leaf(l: Leaf, svm: bool, cpu: u32, count: u32, per_core: u32) -> Leaf {
+    let o = l
+    match o.function {
+        7 => { if o.index == 0 { o.edx = set_bit(o.edx, 29, false) } }, // no IA32_ARCH_CAPABILITIES
+        0x80000001 => {
+            o.ecx = set_bit(o.ecx, 22, true) // topology extensions
+            for bit in [23u32, 24, 28] { o.ecx = set_bit(o.ecx, bit, false) } // performance counters
+        },
+        0x80000008 => {
+            o.ecx = set_range(o.ecx, 12, 15, 7)
+            o.ecx = set_range(o.ecx, 0, 7, count - 1)
+        },
+        0x8000000a => { if !svm { o = Leaf { eax: 0, ebx: 0, ecx: 0, edx: 0, ..o } } },
+        0x80000022 => { o = Leaf { eax: 0, ebx: 0, ecx: 0, edx: 0, ..o } },
+        0x8000001d => {
+            let level = (o.eax >> 5) & 7
+            if level == 1 || level == 2 { o.eax = set_range(o.eax, 14, 25, per_core - 1) }
+            if level == 3 { o.eax = set_range(o.eax, 14, 25, count - 1) }
+        },
+        0x8000001e => {
+            o.eax = cpu
+            o.ebx = set_range(set_range(o.ebx, 0, 7, cpu / per_core), 8, 15, per_core - 1)
+            o.ecx = set_range(o.ecx, 0, 10, 0)
+        },
+        _ => {},
+    }
+    o
+}
+
 /// Extended topology: a thread level, a core level and the terminator. 32 vCPUs is the ceiling,
 /// so the core level always shifts by 5.
 fn push_topology(mut out: Vec<Leaf>, function: u32, cpu: u32, count: u32, bits: u32) {
@@ -131,23 +179,21 @@ fn push_topology(mut out: Vec<Leaf>, function: u32, cpu: u32, count: u32, bits: 
     out.push(Leaf { index: 2, ecx: 2, ..base })
 }
 
-const BRAND: str = "Intel(R) Xeon(R) Processor"
-
-/// Four brand-string bytes at `at`, as a register holds them.
-fn brand_word(at: u64) -> u32 {
+/// Four bytes of `brand` at `at`, as a register holds them.
+fn brand_word(brand: str, at: u64) -> u32 {
     let w: u32 = 0
     for i in 0..4 {
-        if at + i < BRAND.len() { w |= BRAND.byte(at + i).to_u32() << (i.to_u32() * 8) }
+        if at + i < brand.len() { w |= brand.byte(at + i).to_u32() << (i.to_u32() * 8) }
     }
     w
 }
 
 /// Hides the host's model behind a generic brand string, NUL-padded to 48 bytes.
-fn set_brand(mut out: Vec<Leaf>) {
+fn set_brand(mut out: Vec<Leaf>, brand: str) {
     for n in 0..3 {
         if find(out, 0x80000002 + n.to_u32(), 0) is .Some(i) {
             let at = n * 16
-            out[i] = Leaf { eax: brand_word(at), ebx: brand_word(at + 4), ecx: brand_word(at + 8), edx: brand_word(at + 12), ..out[i] }
+            out[i] = Leaf { eax: brand_word(brand, at), ebx: brand_word(brand, at + 4), ecx: brand_word(brand, at + 8), edx: brand_word(brand, at + 12), ..out[i] }
         }
     }
 }

@@ -30,6 +30,8 @@ pub const API_VERSION: i32 = 12
 pub const CAP_EXCEPTION_PAYLOAD: u64 = 164
 pub const CAP_PMU_CAPABILITY: u64 = 212
 
+pub const GET_MSRS: u64 = 0xc008ae88
+
 /// The capabilities Firecracker refuses to start without (`Kvm::DEFAULT_CAPABILITIES`): IRQCHIP,
 /// USER_MEMORY, SET_TSS_ADDR, EXT_CPUID, MP_STATE, IRQFD, PIT2, PIT_STATE2, IOEVENTFD,
 /// ADJUST_CLOCK, VCPU_EVENTS, DEBUGREGS, XSAVE, XCRS.

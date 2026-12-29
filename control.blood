@@ -89,21 +89,22 @@ fn resume_vm(vm: fc.vmm.Vm) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails {
 fn read_load(body: str) -> (fc.snapshot.Load, bool) fails { std.json.Bad, fc.sys.Error } {
     let j = std.json.Cursor.new(std.bytes.of_str(body))
     fc.config.known(j, ["snapshot_path", "mem_file_path", "mem_backend", "enable_diff_snapshots", "track_dirty_pages",
-        "resume_vm", "network_overrides", "vsock_override", "drive_overrides", "clock_realtime"])?
+        "resume_vm", "huge_pages", "network_overrides", "vsock_override", "drive_overrides", "clock_realtime"])?
     let memory = j.opt_str("mem_file_path")?
-    let uffd = false
+    let kind = "File"
     if j.opt_field("mem_backend")? is .Some(b) {
         if memory is .Some(_) { fail fc.sys.Error { what: "too many fields: either `mem_backend` or `mem_file_path` exclusively is required" } }
-        let kind = b.field("backend_type")?.as_str()?
-        if kind != "File" && kind != "Uffd" { fail fc.sys.Error { what: "backend_type must be File or Uffd" } }
-        uffd = kind == "Uffd"
+        kind = b.field("backend_type")?.as_str()?
+        if !fc.config.one_of(kind, ["File", "Uffd", "SharedMemfd"]) { fail fc.sys.Error { what: "backend_type must be File, Uffd or SharedMemfd" } }
         memory = .Some(b.field("backend_path")?.as_str()?)
     }
     let .Some(from) = memory else { fail fc.sys.Error { what: "missing field: either `mem_backend` or `mem_file_path` is required" } }
     let vsock: Option<str> = .None
     if j.opt_field("vsock_override")? is .Some(v) { vsock = .Some(v.field("uds_path")?.as_str()?) }
+    let huge = j.str_or("huge_pages", "Snapshot")?
+    if huge != "Snapshot" && !fc.config.is_page_size(huge) { fail fc.sys.Error { what: "huge_pages must be Snapshot, None, Transparent or 2M" } }
     let l = fc.snapshot.Load {
-        path: j.field("snapshot_path")?.as_str()?, memory: from, uffd, vsock,
+        path: j.field("snapshot_path")?.as_str()?, memory: from, kind, huge, vsock,
         track: j.bool_or("track_dirty_pages", false)? || j.bool_or("enable_diff_snapshots", false)?,
         realtime: j.bool_or("clock_realtime", false)?,
         taps: read_pairs(j, "network_overrides", "iface_id", "host_dev_name")?,
@@ -169,6 +170,7 @@ pub fn before_boot(mut c: fc.config.Config, r: fc.http.Request) -> fc.http.Reply
             "PUT vsock" => c.set_vsock(j)?,
             "PUT entropy" => c.set_entropy(j)?,
             "PUT balloon" => c.set_balloon(j)?,
+            "PUT cpu-config" => c.set_cpu(r.body)?,
             "PUT logger" => c.set_logger(j)?,
             "PUT metrics" => c.set_metrics(j)?,
             "PUT serial" => c.set_serial(j)?,
@@ -264,7 +266,7 @@ fn after_boot(vm: fc.vmm.Vm, mut c: fc.config.Config, r: fc.http.Request) -> fc.
             },
             "GET balloon" => return if id == "statistics" { balloon_stats(vm) } else { unknown(r) },
             "PUT boot-source" | "PUT machine-config" | "PATCH machine-config" | "PUT drives" | "PUT network-interfaces"
-                | "PUT vsock" | "PUT entropy" | "PUT balloon" | "PUT logger" | "PUT metrics" | "PUT serial" => return fc.http.fault(PRE_BOOT_ONLY),
+                | "PUT vsock" | "PUT entropy" | "PUT balloon" | "PUT cpu-config" | "PUT logger" | "PUT metrics" | "PUT serial" => return fc.http.fault(PRE_BOOT_ONLY),
             _ => return unknown(r),
         }
         fc.http.ok()

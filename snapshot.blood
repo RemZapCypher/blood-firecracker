@@ -20,7 +20,6 @@ const GET_IRQCHIP: u64 = 0xc208ae62
 const SET_IRQCHIP: u64 = 0x8208ae63
 const GET_CPUID2: u64 = 0xc008ae91
 const GET_MSR_INDEX_LIST: u64 = 0xc004ae02
-const GET_MSRS: u64 = 0xc008ae88
 const GET_TSC_KHZ: u64 = 0xaea3
 const SET_TSC_KHZ: u64 = 0xaea2
 const GET_XSAVE: u64 = 0x9000aea4
@@ -81,7 +80,7 @@ fn has_shadow_stack(cpuid: fc.sys.Raw) -> bool needs { std.Unsafe } { has_featur
 fn has_vmx(cpuid: fc.sys.Raw) -> bool needs { std.Unsafe } { has_feature(cpuid, 1, 20, 5) }
 
 /// The MSRs to save for a guest with this CPUID.
-fn msrs_to_save(kvm: i32, cpuid: fc.sys.Raw) -> Vec<u32> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+fn msrs_to_save(kvm: i32, cpuid: fc.sys.Raw, templated: Vec<u32>) -> Vec<u32> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let list = fc.sys.alloc(16384)?
     defer { let _ = fc.sys.Sys.munmap(list.addr, list.len) ?? -1 }
     list.put32(0, 4000)
@@ -90,6 +89,7 @@ fn msrs_to_save(kvm: i32, cpuid: fc.sys.Raw) -> Vec<u32> needs { fc.sys.Sys, std
     for i in 0..list.get32(0).to_u64() { let m = list.get32(4 + i * 4); if is_saved(m) { out.push(m) } }
     // KVM leaves these out of its list; what the guest's CPUID promises decides.
     let extra: Vec<(u32, u32)> = []
+    for m in templated { extra.push((m, 1)) }
     if has_feature(cpuid, 1, 24, 12) {
         extra.push((0x200, 16))
         extra.push((0x250, 1))
@@ -125,12 +125,12 @@ fn restore_part(mut r: fc.state.Reader, fd: i32, buf: fc.sys.Raw, req: u64) need
     let _ = fc.sys.ioctl(fd, req, buf.addr, "cannot restore KVM state $req")?
 }
 
-fn save_vcpu(mut out: Vec<u8>, kvm: i32, vm: i32, fd: i32, held: Option<Tsc>, buf: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+fn save_vcpu(mut out: Vec<u8>, templated: Vec<u32>, kvm: i32, vm: i32, fd: i32, held: Option<Tsc>, buf: fc.sys.Raw) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let cpuid = buf.sub(0, 16384)
     cpuid.put32(0, 256)
     let _ = fc.sys.ioctl(fd, GET_CPUID2, cpuid.addr, "cannot read CPUID")?
     fc.state.put_blob(mut out, cpuid.sub(0, 8 + cpuid.get32(0).to_u64() * 40).to_vec())
-    let msrs = msrs_to_save(kvm, cpuid)?
+    let msrs = msrs_to_save(kvm, cpuid, templated)?
     let ssp = has_shadow_stack(cpuid)
     let nested = has_vmx(cpuid)
     out.push_u32_le(fc.sys.ioctl(fd, GET_TSC_KHZ, 0, "cannot read the TSC frequency")?.to_u32())
@@ -145,7 +145,7 @@ fn save_vcpu(mut out: Vec<u8>, kvm: i32, vm: i32, fd: i32, held: Option<Tsc>, bu
         buf.put64(8, m.to_u64())
         buf.put64(16, 0)
         // KVM lists a few MSRs that this guest's configuration cannot read; they hold no state.
-        if (fc.sys.Sys.ioctl(fd, GET_MSRS, buf.addr) ?? 0) == 1 { values.push((m, buf.get64(16))) }
+        if (fc.sys.Sys.ioctl(fd, fc.kvm.GET_MSRS, buf.addr) ?? 0) == 1 { values.push((m, buf.get64(16))) }
     }
     let tsc: u64 = 0
     for (m, v) in values { if m == MSR_TSC { tsc = v } }
@@ -225,12 +225,13 @@ pub fn create(vm: fc.vmm.Vm, c: fc.config.Config, path: str, memory: str, diff: 
     let buf = fc.sys.alloc(262144)?
     defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
     let out = fc.state.start()
-    fc.state.put_blob(mut out, std.bytes.of_str(c.json()))
+    fc.state.put_blob(mut out, std.bytes.of_str(c.json_for_snapshot()))
+    let templated = c.templated_msrs()?
     let clock: Option<u64> = .None
     let tscs: Vec<Tsc> = []
     vm.devices.with { mut d => if d.held is .Some(h) { clock = .Some(h.clock); tscs = h.tscs.clone() } }
     for i in 0..vm.vcpus.len() {
-        save_vcpu(mut out, vm.kvm, vm.fd, vm.vcpus[i].fd, if i < tscs.len() { .Some(tscs[i]) } else { .None }, buf)?
+        save_vcpu(mut out, templated, vm.kvm, vm.fd, vm.vcpus[i].fd, if i < tscs.len() { .Some(tscs[i]) } else { .None }, buf)?
     }
     for (get, _, size) in VM_PARTS { part(mut out, vm.fd, buf, get, size)? }
     let _ = fc.sys.ioctl(vm.fd, GET_CLOCK, buf.addr, "cannot read the guest's clock")?
@@ -256,7 +257,7 @@ pub fn create(vm: fc.vmm.Vm, c: fc.config.Config, path: str, memory: str, diff: 
 
 /// What to change between the saved microVM and the one started from it.
 pub struct Load {
-    path: str, memory: str, uffd: bool = false, track: bool = false, realtime: bool = false,
+    path: str, memory: str, kind: str, huge: str, track: bool = false, realtime: bool = false,
     taps: Vec<(str, str)>, drives: Vec<(str, str)>, vsock: Option<str> = .None,
 }
 
@@ -285,10 +286,16 @@ pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, f
     }
 
     let bytes = next.mem_mib << 20
-    let m = if l.uffd { fc.mem.GuestMemory.allocate(bytes, l.track)? } else { fc.mem.GuestMemory.from_snapshot(bytes, l.memory, l.track)? }
-    if l.uffd { m.share_faults(l.memory)? }
+    if l.huge != "Snapshot" { next.huge_pages = l.huge.clone() }
+    next.mem_backend = .Some((l.kind.clone(), l.memory.clone()))
+    if l.kind == "File" && next.huge_pages == "2M" {
+        fail fc.sys.Error { what: "Cannot restore hugetlbfs backed snapshot by mapping the memory file. Please use the `Uffd` or `SharedMemfd` backend." }
+    }
+    let m = if l.kind == "File" { fc.mem.GuestMemory.from_snapshot(bytes, l.memory, l.track, next.huge_pages)? }
+        else { fc.mem.GuestMemory.allocate(bytes, l.track, next.huge_pages, l.kind == "SharedMemfd")? }
+    if l.kind != "File" { m.share_faults(l.memory)? }
     let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
-    let vm = fc.vmm.setup_vm(kvm)?
+    let vm = fc.vmm.setup_vm(kvm, fc.template.none().caps)?
     fc.vmm.attach_memory(vm, m)?
     let devices = fc.vmm.new_devices(next)?
     let vcpus = fc.vmm.new_vcpus(kvm, vm, next.vcpus)?
@@ -335,7 +342,7 @@ fn rewind_tscs(vcpus: Vec<fc.vmm.Vcpu>, saved: Vec<Tsc>, buf: fc.sys.Raw) -> u64
                 let msr = buf.sub(128, 64)
                 msr.put64(0, 1)
                 msr.put64(8, MSR_TSC.to_u64())
-                let _ = fc.sys.ioctl(fd, GET_MSRS, msr.addr, "cannot read the TSC")?
+                let _ = fc.sys.ioctl(fd, fc.kvm.GET_MSRS, msr.addr, "cannot read the TSC")?
                 let ahead = msr.get64(16).wrapping_sub(want)
                 let _ = fc.sys.ioctl(fd, GET_ATTR, buf.addr, "cannot read the TSC offset")?
                 buf.put64(64, buf.get64(64).wrapping_sub(ahead))

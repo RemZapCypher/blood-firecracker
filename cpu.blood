@@ -96,21 +96,51 @@ const BOOT_MSRS: [(u32, u64); 11] = [
     (0xc0000084, 0), (0xc0000082, 0), (0x10, 0), (0x1a0, 1), (0x2ff, 0x806),
 ]
 
-/// Brings vCPU `fd` to the state the kernel expects at its entry point.
-pub fn configure(fd: i32, e: Entry, cpuid: Vec<fc.cpuid.Leaf>) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+/// Sets vCPU `fd`'s CPUID. Which MSRs it has depends on this.
+pub fn set_cpuid(fd: i32, cpuid: Vec<fc.cpuid.Leaf>) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let buf = fc.sys.alloc(16384)?
+    defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
     fc.cpuid.store(buf, cpuid)
     let _ = fc.sys.ioctl(fd, fc.kvm.SET_CPUID2, buf.addr, "cannot set CPUID")?
+}
 
-    let msrs = fc.sys.alloc(4096)?
-    msrs.put32(0, 11)
-    for i in 0..11 {
-        msrs.put32(8 + i * 16, BOOT_MSRS[i].0)
-        msrs.put64(16 + i * 16, BOOT_MSRS[i].1)
+/// The MSR values `t` asks for, over those vCPU `fd` has.
+pub fn templated_msrs(fd: i32, t: fc.template.Template) -> Vec<(u32, u64)> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let out: Vec<(u32, u64)> = []
+    let buf = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
+    for c in t.msrs {
+        buf.put64(0, 1)
+        buf.put64(8, c.msr.to_u64())
+        buf.put64(16, 0)
+        if (fc.sys.Sys.ioctl(fd, fc.kvm.GET_MSRS, buf.addr) ?? 0) != 1 {
+            fail fc.sys.Error { what: "Template changes an MSR entry not supported by KVM: Register Address: ${c.msr}" }
+        }
+        out.push((c.msr, (buf.get64(16) & (std.u64.MAX ^ c.mask)) | c.value))
     }
-    if fc.sys.ioctl(fd, fc.kvm.SET_MSRS, msrs.addr, "cannot set MSRs")? != 11 {
-        fail fc.sys.Error { what: "KVM refused a boot MSR" }
+    out
+}
+
+/// Writes MSRs one at a time, to name the one KVM refuses.
+fn set_msrs(fd: i32, list: Vec<(u32, u64)>) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let buf = fc.sys.alloc(4096)?
+    defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
+    for (msr, value) in list {
+        buf.put64(0, 1)
+        buf.put64(8, msr.to_u64())
+        buf.put64(16, value)
+        if fc.sys.ioctl(fd, fc.kvm.SET_MSRS, buf.addr, "cannot set MSRs")? != 1 {
+            fail fc.sys.Error { what: "KVM refused MSR $msr at boot" }
+        }
     }
+}
+
+/// Brings vCPU `fd` to the state the kernel expects at its entry point.
+pub fn configure(fd: i32, e: Entry, msrs: Vec<(u32, u64)>) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    // The boot values win over a template's.
+    let all = msrs.clone()
+    for i in 0..11 { all.push(BOOT_MSRS[i]) }
+    set_msrs(fd, all)?
 
     // struct kvm_fpu: fcw at 128 and mxcsr at 408.
     let fpu = fc.sys.alloc(4096)?

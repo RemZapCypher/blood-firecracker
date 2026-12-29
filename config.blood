@@ -35,6 +35,12 @@ pub struct Config {
     mem_mib: u64 = 128,
     smt: bool = false,
     track_dirty: bool = false,
+    /// `None`, `Transparent` or `2M`.
+    huge_pages: str = "None",
+    /// A built-in CPU template's name, or a custom one's JSON; at most one is set.
+    cpu_template: str = "", cpu_config: str = "",
+    /// How memory is shared with another process, as (type, socket).
+    mem_backend: Option<(str, str)> = .None,
     /// Not part of the guest: a snapshot does not carry these.
     log: fc.log.Log = fc.log.Log {},
     metrics: fc.metrics.Metrics = fc.metrics.Metrics {},
@@ -43,7 +49,7 @@ pub struct Config {
     boot_timer: Option<(u64, u64)> = .None,
 }
 
-const NOT_YET: [str; 4] = ["cpu-config", "memory-hotplug", "pmem", "device-passthrough"]
+const NOT_YET: [str; 3] = ["memory-hotplug", "pmem", "device-passthrough"]
 
 fn invalid(what: str) -> fc.sys.Error { fc.sys.Error { what: what.clone() } }
 
@@ -70,21 +76,21 @@ fn is_id(id: str) -> bool {
 }
 
 /// Reads a whole `--config-file`.
-pub fn parse(text: str, id: str) -> Config needs { fc.sys.Sys } fails { fc.sys.Error } {
+pub fn parse(text: str, id: str) -> Config needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let out = new(id)
     out.load(text)?
     out
 }
 
 /// Reads a whole configuration over the defaults in `c`.
-pub fn Config.load(mut c: Config, text: str) needs { fc.sys.Sys } fails { fc.sys.Error } {
+pub fn Config.load(mut c: Config, text: str) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     try { c.read(std.json.Cursor.new(std.bytes.of_str(text)))? } catch {
         std.json.Bad { .. } => fail invalid("malformed JSON, or a field that is missing or has the wrong type"),
         fc.sys.Error { what } => fail fc.sys.Error { what },
     }
 }
 
-fn Config.read(mut c: Config, j: std.json.Cursor) needs { fc.sys.Sys } fails { std.json.Bad, fc.sys.Error } {
+fn Config.read(mut c: Config, j: std.json.Cursor) needs { fc.sys.Sys, std.Unsafe } fails { std.json.Bad, fc.sys.Error } {
     for name in NOT_YET {
         if j.opt_field(name)? is .Some(section) {
             if section.raw()?.len() > 2 { fail invalid("section $name is not supported yet") }
@@ -96,6 +102,14 @@ fn Config.read(mut c: Config, j: std.json.Cursor) needs { fc.sys.Sys } fails { s
     if j.opt_field("metrics")? is .Some(s) { c.set_metrics(s)? }
     c.set_boot(j.field("boot-source")?)?
     if j.opt_field("machine-config")? is .Some(s) { c.set_machine(s, true)? }
+    if j.opt_field("cpu-config")? is .Some(s) {
+        // The template itself, or the path of a file that holds it.
+        match s.kind()? {
+            .Null => {},
+            .Str => { let text = fc.sys.read_text(s.as_str()?)?; c.set_cpu(text)? },
+            _ => c.set_cpu(std.bytes.to_str(s.raw()?) ?? "")?,
+        }
+    }
     if j.opt_field("drives")? is .Some(list) {
         let it = list
         while it.next_elem()? is .Some(d) { c.put_drive(d)? }
@@ -193,9 +207,34 @@ pub fn Config.set_boot(mut c: Config, j: std.json.Cursor) fails { std.json.Bad, 
     c.kernel = move kernel
 }
 
+/// Takes a custom CPU template, in place of any other.
+pub fn Config.set_cpu(mut c: Config, text: str) fails { fc.sys.Error } {
+    let _ = fc.template.parse(text)?
+    c.cpu_config = text.clone()
+    c.cpu_template = ""
+}
+
+/// The MSRs the template changed, which a snapshot must carry.
+pub fn Config.templated_msrs(c: Config) -> Vec<u32> fails { fc.sys.Error } {
+    let t = if c.cpu_config != "" { fc.template.parse(c.cpu_config)? } else if c.cpu_template != "" { fc.template.built_in(c.cpu_template)? }
+        else { fc.template.none() }
+    let out: Vec<u32> = []
+    for m in t.msrs { out.push(m.msr) }
+    out
+}
+
+/// The template to apply on a host with this CPUID.
+pub fn Config.template(c: Config, host: Vec<fc.cpuid.Leaf>) -> fc.template.Template fails { fc.sys.Error } {
+    if c.cpu_config != "" { return fc.template.parse(c.cpu_config)? }
+    if c.cpu_template == "" { return fc.template.none() }
+    let vendor = if fc.cpuid.find(host, 0, 0) is .Some(i) { host[i].ebx } else { 0 }
+    let version = if fc.cpuid.find(host, 1, 0) is .Some(i) { host[i].eax } else { 0 }
+    fc.template.named(c.cpu_template, vendor, version)?
+}
+
 /// Sets the machine's shape: all of it (`whole`), or only the fields given.
 pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails { std.json.Bad, fc.sys.Error } {
-    known(j, ["vcpu_count", "mem_size_mib", "smt", "huge_pages", "track_dirty_pages", "cpu_template"])?
+    known(j, ["vcpu_count", "mem_size_mib", "smt", "huge_pages", "track_dirty_pages", "cpu_template", "pcie_hotplug_ports", "mem_backend"])?
     let vcpus = c.vcpus
     let mem = c.mem_mib
     let smt = if whole { false } else { c.smt }
@@ -208,17 +247,34 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
         track = b
         given = true
     }
-    for name in ["huge_pages", "cpu_template"] {
-        if j.opt_str(name)? is .Some(v) {
-            if v != "None" { fail invalid("$name is not supported yet") }
-            given = true
+    let huge = if whole { "None" } else { c.huge_pages.clone() }
+    if j.opt_str("huge_pages")? is .Some(v) {
+        if !is_page_size(v) { fail invalid("huge_pages must be None, Transparent or 2M") }
+        huge = v
+        given = true
+    }
+    let template: Option<str> = if whole { .Some("") } else { .None }
+    if j.opt_str("cpu_template")? is .Some(v) {
+        if !one_of(v, ["None", "C3", "T2", "T2S", "T2CL", "T2A"]) { fail invalid("unknown cpu_template $v") }
+        template = .Some(if v == "None" { "" } else { v })
+        given = true
+    }
+    if j.u64_or("pcie_hotplug_ports", 0)? != 0 { fail invalid("pcie_hotplug_ports is not supported yet") }
+    let backend = c.mem_backend.clone()
+    if whole || is_null(j, "mem_backend")? { backend = .None; given = true }
+    if j.opt_field("mem_backend")? is .Some(b) {
+        given = true
+        known(b, ["backend_type", "backend_path"])?
+        if b.field("backend_type")?.as_str()? != "SharedMemfd" {
+            fail invalid("Machine config error: Only the `SharedMemfd` backend type is valid for `mem_backend` in the machine configuration.")
         }
+        backend = .Some(("SharedMemfd", b.field("backend_path")?.as_str()?))
     }
     if !given { fail invalid("Empty PATCH request.") }
     if vcpus == 0 || vcpus > MAX_VCPUS || (smt && vcpus > 1 && vcpus % 2 != 0) {
         fail invalid("Machine config error: The number of vCPUs must be greater than 0, at most 32, and must be 1 or an even number if SMT is enabled.")
     }
-    if mem == 0 || mem > 1048576 { fail invalid("Machine config error: The memory size (MiB) is either 0 or exceeds the architectural maximum.") }
+    if mem == 0 || mem > 1048576 || (huge != "None" && mem % 2 != 0) { fail invalid("Machine config error: The memory size (MiB) is either 0, not a multiple of the huge page size, or exceeds the architectural maximum.") }
     if c.balloon is .Some(b) {
         if b.amount_mib > mem { fail invalid("Machine config error: The memory size (MiB) is smaller than the previously set balloon device target size.") }
     }
@@ -226,6 +282,23 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
     c.mem_mib = mem
     c.smt = smt
     c.track_dirty = track
+    c.huge_pages = move huge
+    c.mem_backend = move backend
+    if template is .Some(t) { c.cpu_template = t.clone(); c.cpu_config = "" }
+}
+
+pub fn one_of(s: str, names: [str]) -> bool {
+    for n in names { if n == s { return true } }
+    false
+}
+
+pub fn is_page_size(s: str) -> bool { one_of(s, ["None", "Transparent", "2M"]) }
+
+/// Whether field `name` is there and null.
+fn is_null(j: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    let it = j
+    while it.next_field()? is .Some(f) { if f.key_eq(name) { return f.value.kind()? == .Null } }
+    false
 }
 
 /// Points a restored drive at another file.
@@ -407,11 +480,24 @@ fn Rates.json(r: Rates) -> str {
 }
 
 pub fn Config.machine_json(c: Config) -> str {
-    "{\"vcpu_count\":${c.vcpus},\"mem_size_mib\":${c.mem_mib},\"smt\":${c.smt},\"track_dirty_pages\":${c.track_dirty},\"huge_pages\":\"None\"}"
+    let out = "{\"vcpu_count\":${c.vcpus},\"mem_size_mib\":${c.mem_mib},\"smt\":${c.smt},"
+    if c.cpu_template != "" { out.push("\"cpu_template\":\"${c.cpu_template}\",") }
+    out.push("\"track_dirty_pages\":${c.track_dirty},\"huge_pages\":\"${c.huge_pages}\"")
+    if c.mem_backend is .Some((kind, path)) { out.push(",\"mem_backend\":{\"backend_type\":\"$kind\",\"backend_path\":${quote(path)}}") }
+    out.push("}")
+    out
 }
 
 pub fn BalloonConfig.json(b: BalloonConfig) -> str {
     "{\"amount_mib\":${b.amount_mib},\"deflate_on_oom\":${b.deflate_on_oom},\"stats_polling_interval_s\":${b.interval_s}}"
+}
+
+/// The configuration a snapshot carries: how memory was shared is for the next load to say.
+pub fn Config.json_for_snapshot(c: Config) -> str {
+    if c.mem_backend is .Some((kind, path)) {
+        return c.json().replace(",\"mem_backend\":{\"backend_type\":\"$kind\",\"backend_path\":${quote(path)}}", "")
+    }
+    c.json()
 }
 
 /// The whole configuration, in the shape `--config-file` takes.
@@ -432,6 +518,7 @@ pub fn Config.json(c: Config) -> str {
         out.push(",\"rx_rate_limiter\":${n.rx.json()},\"tx_rate_limiter\":${n.tx.json()}}")
     }
     out.push("]")
+    if c.cpu_config != "" { out.push(",\"cpu-config\":${c.cpu_config}") }
     if c.vsock is .Some(v) { out.push(",\"vsock\":{\"guest_cid\":${v.cid},\"uds_path\":${quote(v.path)}}") }
     if c.balloon is .Some(b) { out.push(",\"balloon\":${b.json()}") }
     if c.entropy is .Some(r) { out.push(",\"entropy\":{\"rate_limiter\":${r.json()}}") }

@@ -133,6 +133,18 @@ pub fn alloc(len: u64) -> Raw needs { Sys } fails { Error } {
     Raw { addr, len }
 }
 
+/// Reads the whole text file at `path`.
+pub fn read_text(path: str) -> str needs { Sys, std.Unsafe } fails { Error } {
+    let fd = open(path, O_RDONLY)?
+    defer { let _ = Sys.close(fd) ?? -1 }
+    let size = file_size(fd)?
+    if size == 0 || size > 67108864 { fail Error { what: "$path is empty or too large" } }
+    let buf = alloc(size)?
+    defer { let _ = Sys.munmap(buf.addr, buf.len) ?? -1 }
+    if !read_exact(fd, buf, 0) { fail Error { what: "cannot read $path" } }
+    std.bytes.to_str(buf.to_vec()) ?? { fail Error { what: "$path is not UTF-8" } }
+}
+
 /// Opens `path`, naming it in the failure. A file it creates is readable by all, writable by us.
 pub fn open(path: str, flags: i32) -> i32 needs { Sys } fails { Error } {
     try {

@@ -75,7 +75,7 @@ test "the keyboard controller resets and reports its control byte" {
 test "cpuid describes the vcpu topology" {
     let leaf = fc.cpuid.Leaf { function: 0, index: 0, flags: 0, eax: 0x20, ebx: 0x756e6547, ecx: 0, edx: 0 }
     let host: Vec<fc.cpuid.Leaf> = [leaf, fc.cpuid.Leaf { function: 1, ebx: 0, ecx: 0x20, ..leaf }, fc.cpuid.Leaf { function: 0xb, ..leaf }]
-    let got = fc.cpuid.normalize(host, 3, 4, true)
+    let got = fc.cpuid.normalize(fc.cpuid.templated(host, fc.template.none())?, 3, 4, true)
     assert got[1].ebx == 0x03040800
     assert got[1].ecx == 0x81000000
     assert got[1].edx == 1 << 28
@@ -83,6 +83,39 @@ test "cpuid describes the vcpu topology" {
     assert got[2].ebx == 2
     assert got[3].ebx == 4
     assert got[3].edx == 3
+}
+
+test "cpuid on AMD hides counters and describes the caches" {
+    let leaf = fc.cpuid.Leaf { function: 0, index: 0, flags: 0, eax: 0x10, ebx: 0x68747541, ecx: 0, edx: 0 }
+    let host: Vec<fc.cpuid.Leaf> = [
+        leaf, fc.cpuid.Leaf { function: 7, edx: 0xffffffff, ..leaf }, fc.cpuid.Leaf { function: 0x80000001, ecx: 0xffffffff, ..leaf },
+        fc.cpuid.Leaf { function: 0x80000002, ..leaf }, fc.cpuid.Leaf { function: 0x80000008, ..leaf },
+        fc.cpuid.Leaf { function: 0x8000000a, edx: 9, ..leaf }, fc.cpuid.Leaf { function: 0x8000001d, index: 3, eax: 0x163, ..leaf },
+        fc.cpuid.Leaf { function: 0x8000001e, ..leaf },
+    ]
+    let got = fc.cpuid.normalize(fc.cpuid.templated(host, fc.template.none())?, 5, 8, true)
+    assert got[1].edx == 0xdfffffff
+    assert got[2].ecx == 0xee7ffffb
+    assert got[3].eax == 0x20444d41 // "AMD "
+    assert got[4].ecx == 0x7007
+    assert got[5].edx == 0
+    assert got[6].eax == 0x1c163
+    assert got[7].eax == 5 && got[7].ebx & 0xffff == 0x102
+}
+
+test "CPU templates change the bits they name" {
+    for name in ["C3", "T2", "T2S", "T2CL", "T2A"] { assert fc.template.built_in(name)?.leaves.len() > 8 }
+    let t = fc.template.parse(r#"{"cpuid_modifiers":[{"leaf":"0x7","subleaf":"0","flags":1,"modifiers":[{"register":"ecx","bitmap":"0b1x0_x"}]}]}"#)?
+    let leaves: Vec<fc.cpuid.Leaf> = [fc.cpuid.Leaf { function: 7, index: 0, flags: 0, eax: 0, ebx: 0, ecx: 0x17, edx: 0 }]
+    t.apply(mut leaves)?
+    assert leaves[0].ecx == 0x1d
+    assert leaves[0].flags == 1
+    let r = try fc.template.named("T2", 0x756e6547, 0xc0652)
+    let .Err(e) = r else { fail std.NotFound {} }
+    assert e.what.contains("not permitted")
+    leaves.clear()
+    let missing = try t.apply(mut leaves)
+    let .Err(_) = missing else { fail std.NotFound {} }
 }
 
 const JSON: str = r#"{"boot-source":{"kernel_image_path":"k","boot_args":"a=b","initrd_path":null},"vsock":null,"network-interfaces":[],

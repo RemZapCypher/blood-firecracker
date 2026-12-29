@@ -10,7 +10,9 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 
 - x86_64 guests on Linux/KVM, 1 to 32 vCPUs
 - ELF `vmlinux` (PVH and 64-bit entry) and `bzImage` kernels, with or without an initrd
-- ACPI and MP tables, CPUID normalization for Intel hosts
+- ACPI and MP tables, CPUID normalization for Intel and AMD hosts, and CPU templates: custom ones
+  (`/cpu-config`) and the built-in C3, T2, T2S, T2CL and T2A
+- Transparent and 2 MiB huge pages, and guest memory shared with another process (`SharedMemfd`)
 - Serial console, i8042 reset and Ctrl+Alt+Del. `/serial` sends the console to a file at a limited rate
 - The logger, and metrics in Firecracker's JSON layout. Fields that nothing here counts stay 0, among
   them the seccomp, signal, MMDS and interrupt groups. The boot timer works too
@@ -30,9 +32,8 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
 
 ## Not ported yet
 
-pmem, memory hotplug, PCI and device hotplug, CPU templates, `SharedMemfd` snapshots, gdb, vhost-user and
-io_uring block engines, and aarch64. Free page hinting and reporting are missing from the balloon. On AMD
-hosts only the common part of CPUID normalization applies. Guest-initiated I/O runs on the vCPU thread, not
+pmem, memory hotplug, PCI and device hotplug, gdb, vhost-user and
+io_uring block engines, and aarch64. Free page hinting and reporting are missing from the balloon. Guest-initiated I/O runs on the vCPU thread, not
 on a device thread.
 
 ## Build and run
@@ -65,8 +66,10 @@ sudo build/static/jailer --id vm-1 --exec-file build/static/firecracker --uid 12
 ## Test
 
 `blood test` runs the unit tests. `tests/boot.sh` boots real guests, `tests/api.sh` drives one through the API
-with every device attached, `tests/snapshot.sh` saves and restores one, and `tests/jail.sh` boots one in a jail.
-No test needs root, so two things the jailer does are untested: making device nodes and writing cgroup limits.
+with every device attached, `tests/snapshot.sh` saves and restores one, `tests/shape.sh`
+covers CPU templates and kinds of memory, and `tests/jail.sh` boots one in a jail.
+No test needs root, so two things the jailer does are untested: making device nodes and writing cgroup limits. Nor has
+anything run on an AMD host, on 2 MiB pages, or with a built-in CPU template: those need hardware or root.
 The tests read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see
 its getting-started guide).
 
