@@ -503,12 +503,15 @@ fn event_loop(vm: fc.vmm.Vm, mut c: fc.config.Config, mut api: fc.http.Server) n
     let buf = fc.sys.alloc(4096)?
     let input_open = true
     let m = vm.mem
+    let gdb = fc.gdb.new(vm.gdb, vm.vcpus.len())?
+    if c.gdb is .Some(path) { let _ = c.log.say(fc.log.INFO, "fc.gdb", "The guest waits for a debugger: target remote $path") }
     while true {
         p.clear()
         let woken = p.add(vm.wake, fc.sys.POLLIN)
         let room = if input_open { vm.devices.with { mut d => d.uart.room() } } else { 0 }
         let input = if room > 0 { p.add(0, fc.sys.POLLIN) } else { 0 }
         api.watch(mut p)
+        gdb.watch(mut p)
         let taps: Vec<(u64, u64)> = []
         let timeout = vm.devices.with { mut d => watch_devices(mut d, mut p, mut taps) }
         // With a full FIFO, input stays in the host's buffer until the guest reads.
@@ -521,6 +524,10 @@ fn event_loop(vm: fc.vmm.Vm, mut c: fc.config.Config, mut api: fc.http.Server) n
         let slots = vm.devices.with { mut d => serve_devices(mut d, p, ready, m, std.perf.now_ns()) }
         for s in slots { vm.interrupt(s) }
         if vm.pci { finish_removals(vm, mut c) }
+        if !gdb.serve(vm, p) {
+            c.metrics.flush(vm, std.perf.now_ns())
+            vm.stop(0, "")
+        }
         for (fd, r) in api.receive(p) {
             let a = after_boot(vm, mut c, r)
             note(mut c, r, a)
@@ -528,6 +535,7 @@ fn event_loop(vm: fc.vmm.Vm, mut c: fc.config.Config, mut api: fc.http.Server) n
         }
         let ending = vm.ending.load(.SeqCst)
         if ending != 0 {
+            gdb.farewell()
             c.metrics.flush(vm, std.perf.now_ns())
             vm.stop((ending - 1).to_i32(), "")
         }

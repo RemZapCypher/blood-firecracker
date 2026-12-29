@@ -40,6 +40,9 @@ pub struct Gate {
     parked: std.sync.Atomic<u64>,
     /// Each vCPU's thread id, 0 until it runs.
     tids: Vec<std.sync.Atomic<u32>>,
+    /// The vCPUs a debugger keeps stopped while others run, and those that have run into something:
+    /// 1 for a breakpoint instruction, 2 for a debug exception.
+    held: Vec<std.sync.Atomic<bool>>, hits: Vec<std.sync.Atomic<u32>>,
 }
 
 /// A built microVM. Only the devices and the gate change once it runs.
@@ -51,6 +54,8 @@ pub struct Vm {
     /// One more than the exit code, once a vCPU has ended the microVM.
     ending: std.sync.Atomic<u32> = std.sync.Atomic.new(0),
     pci: bool = false,
+    /// The socket a debugger may connect to, or -1.
+    gdb: i32 = -1,
     log: fc.log.Log = fc.log.Log {}, boot_timer: Option<(u64, u64)> = .None,
 }
 
@@ -282,7 +287,10 @@ pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsa
     for v in vcpus { fc.cpu.configure(v.fd, kernel.entry, msrs)? }
     start_generation(m)?
     if c.mem_backend is .Some((_, path)) { m.hand_over(path, [])? }
-    assemble(kvm, vm, move m, move vcpus, move devices, false)?
+    let gdb: i32 = if c.gdb is .Some(path) { fc.sys.unix_listen(path)? } else { -1 }
+    let out = assemble(kvm, vm, move m, move vcpus, move devices, gdb >= 0)?
+    out.gdb = gdb
+    out
 }
 
 pub fn new_vcpus(kvm: i32, vm: i32, count: u64) -> Vec<Vcpu> needs { fc.sys.Sys } fails { fc.sys.Error } {
@@ -299,11 +307,13 @@ pub fn new_vcpus(kvm: i32, vm: i32, count: u64) -> Vec<Vcpu> needs { fc.sys.Sys 
 
 pub fn assemble(kvm: i32, fd: i32, move mem: fc.mem.GuestMemory, move vcpus: Vec<Vcpu>, move devices: Devices, paused: bool) -> Vm needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
     let tids: Vec<std.sync.Atomic<u32>> = []
-    for _ in vcpus { tids.push(std.sync.Atomic.new(0)) }
+    let held: Vec<std.sync.Atomic<bool>> = []
+    let hits: Vec<std.sync.Atomic<u32>> = []
+    for _ in vcpus { tids.push(std.sync.Atomic.new(0)); held.push(std.sync.Atomic.new(false)); hits.push(std.sync.Atomic.new(0)) }
     Vm {
         kvm, fd, mem, vcpus, tty: fc.console.raw_mode()?, wake: fc.sys.new_event()?,
         pci: devices.roots.len() > 0,
-        gate: Gate { paused: std.sync.Atomic.new(paused), parked: std.sync.Atomic.new(0), tids },
+        gate: Gate { paused: std.sync.Atomic.new(paused), parked: std.sync.Atomic.new(0), tids, held, hits },
         devices: std.sync.Mutex.new(devices),
     }
 }
@@ -571,14 +581,21 @@ pub fn Vm.pause(vm: Vm) needs { fc.sys.Sys } {
 pub fn Vm.resume(vm: Vm) needs { fc.sys.Sys } {
     vm.gate.paused.store(false, .SeqCst)
     // A pause right after this must not count vCPUs that have yet to leave the gate.
-    while vm.gate.parked.load(.SeqCst) > 0 { let _ = fc.sys.Sys.usleep(100) }
+    // One that has already hit a breakpoint pauses the rest again.
+    let held: u64 = 0
+    for i in 0..vm.gate.held.len() { if vm.gate.held[i].load(.SeqCst) { held += 1 } }
+    while vm.gate.parked.load(.SeqCst) > held && !vm.gate.paused.load(.SeqCst) { let _ = fc.sys.Sys.usleep(100) }
 }
 
-fn Gate.wait(g: Gate) needs { fc.sys.Sys } {
-    if !g.paused.load(.SeqCst) { return }
-    let _ = g.parked.fetch_add(1, .SeqCst)
-    while g.paused.load(.SeqCst) { let _ = fc.sys.Sys.usleep(500) }
-    let _ = g.parked.fetch_sub(1, .SeqCst)
+fn Gate.is_shut(g: Gate, cpu: u64) -> bool { g.paused.load(.SeqCst) || g.held[cpu].load(.SeqCst) }
+
+fn Gate.wait(g: Gate, cpu: u64) needs { fc.sys.Sys } {
+    // Looks again once it no longer counts as parked: whoever shut the gate may have counted it.
+    while g.is_shut(cpu) {
+        let _ = g.parked.fetch_add(1, .SeqCst)
+        while g.is_shut(cpu) { let _ = fc.sys.Sys.usleep(500) }
+        let _ = g.parked.fetch_sub(1, .SeqCst)
+    }
 }
 
 /// Runs one vCPU on the calling thread until the process ends.
@@ -593,14 +610,14 @@ pub fn Vm.run_vcpu(vm: Vm, v: Vcpu) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
     }
     try { fc.seccomp.install(vm.filter, false)? } catch { fc.sys.Error { what } => vm.end(1, "vCPU ${v.index}: $what") }
     vm.gate.tids[v.index.to_u64()].store(fc.sys.Sys.gettid().to_u32(), .SeqCst)
-    vm.gate.wait()
+    vm.gate.wait(v.index.to_u64())
     while true {
         try { let _ = fc.sys.Sys.ioctl(v.fd, fc.kvm.RUN, 0)? } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR || code == std.os.EAGAIN {
                     // Take the pending kick off the queue: a zero timeout at 512.
                     let _ = fc.sys.Sys.sigtimedwait(v.mask.addr, 0, v.mask.addr + 512) ?? -1
-                    vm.gate.wait()
+                    vm.gate.wait(v.index.to_u64())
                     continue
                 }
                 vm.end(1, "vCPU ${v.index}: KVM_RUN failed: errno $code")
@@ -620,6 +637,13 @@ pub fn Vm.run_vcpu(vm: Vm, v: Vcpu) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
                 else { fc.metrics.count_exit(v.counts, fc.metrics.VCPU_EXIT_MMIO_READ, fc.metrics.VCPU_EXIT_MMIO_READ_AGG, start) }
             },
             fc.kvm.EXIT_INTR => {},
+            fc.kvm.EXIT_DEBUG => {
+                // Only a debugger turns these on. It looks at the vCPU while every one waits here.
+                vm.gate.hits[v.index.to_u64()].store(if v.run.get32(32) == 1 { 2 } else { 1 }, .SeqCst)
+                vm.gate.paused.store(true, .SeqCst)
+                fc.sys.signal_event(vm.wake)
+                vm.gate.wait(v.index.to_u64())
+            },
             fc.kvm.EXIT_HLT | fc.kvm.EXIT_SHUTDOWN => vm.end(0, "vCPU ${v.index}: guest shut down"),
             fc.kvm.EXIT_SYSTEM_EVENT => vm.end(0, "guest system event ${v.run.get32(32)}"),
             fc.kvm.EXIT_FAIL_ENTRY => vm.end(1, "vCPU ${v.index}: entry failed, hardware reason ${v.run.get64(32)}"),

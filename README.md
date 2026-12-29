@@ -34,11 +34,13 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
   filter format directly, with an optional `action` per rule, so there is no separate `seccompiler`
 - The jailer: file system root, devices, user and group, network and PID namespaces, cgroups, resource
   limits, daemonizing. In a user namespace it mounts the host's device nodes, because it cannot make any
+- A GDB server for the guest (`gdb_socket_path` in the machine configuration), always built in. The guest
+  waits at its first instruction until a debugger connects, and ends when it leaves
 - `--config-file`, with or without `--no-api`. Fields that are not supported are refused, not ignored
 
 ## Not ported yet
 
-gdb and aarch64. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
+aarch64. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
 
 ## Build and run
 
@@ -72,7 +74,7 @@ sudo build/static/jailer --id vm-1 --exec-file build/static/firecracker --uid 12
 `blood test` runs the unit tests. `tests/boot.sh` boots real guests, `tests/api.sh` drives one through the API
 with every device attached, `tests/snapshot.sh` saves and restores one, `tests/shape.sh`
 covers CPU templates and kinds of memory, `tests/memory.sh` pmem, hotplug, hinting and reporting,
-`tests/disk.sh` the block device's options, `tests/pci.sh` PCI and hot-plug, and `tests/jail.sh` boots one in a jail.
+`tests/disk.sh` the block device's options, `tests/pci.sh` PCI and hot-plug, `tests/gdb.sh` debugging, and `tests/jail.sh` boots one in a jail.
 No test needs root, so two things the jailer does are untested: making device nodes and writing cgroup limits. Nor has
 anything run on an AMD host, on 2 MiB pages, or with a built-in CPU template: those need hardware or root.
 The tests read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see

@@ -43,6 +43,8 @@ pub struct Config {
     entropy: Option<Rates> = .None,
     /// Devices sit on a PCI bus, which has this many ports to hot-plug more behind.
     pci: bool = false, ports: u64 = 0,
+    /// Where to wait for a debugger, with the guest stopped at its first instruction.
+    gdb: Option<str> = .None,
     mmds: Option<fc.mmds.MmdsConfig> = .None,
     /// The metadata to start with, as JSON.
     metadata: Option<str> = .None,
@@ -256,7 +258,7 @@ pub fn Config.template(c: Config, host: Vec<fc.cpuid.Leaf>) -> fc.template.Templ
 
 /// Sets the machine's shape: all of it (`whole`), or only the fields given.
 pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails { std.json.Bad, fc.sys.Error } {
-    known(j, ["vcpu_count", "mem_size_mib", "smt", "huge_pages", "track_dirty_pages", "cpu_template", "pcie_hotplug_ports", "mem_backend"])?
+    known(j, ["vcpu_count", "mem_size_mib", "smt", "huge_pages", "track_dirty_pages", "cpu_template", "pcie_hotplug_ports", "mem_backend", "gdb_socket_path"])?
     let vcpus = c.vcpus
     let mem = c.mem_mib
     let smt = if whole { false } else { c.smt }
@@ -298,6 +300,8 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
         }
         backend = .Some(("SharedMemfd", b.field("backend_path")?.as_str()?))
     }
+    let gdb: Option<str> = if whole { .None } else { c.gdb.clone() }
+    if j.opt_str("gdb_socket_path")? is .Some(path) { gdb = .Some(path); given = true }
     if !given { fail invalid("Empty PATCH request.") }
     if vcpus == 0 || vcpus > MAX_VCPUS || (smt && vcpus > 1 && vcpus % 2 != 0) {
         fail invalid("Machine config error: The number of vCPUs must be greater than 0, at most 32, and must be 1 or an even number if SMT is enabled.")
@@ -311,6 +315,7 @@ pub fn Config.set_machine(mut c: Config, j: std.json.Cursor, whole: bool) fails 
     }
     c.vcpus = vcpus
     c.ports = ports
+    c.gdb = move gdb
     c.mem_mib = mem
     c.smt = smt
     c.track_dirty = track

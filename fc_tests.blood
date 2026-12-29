@@ -467,3 +467,18 @@ test "a root port: plug, ask for removal, let go" {
     r.remove(0)
     assert r.free_port() == .Some(0) && r.read(p, slot) >> 16 & 0x40 == 0
 }
+
+test "GDB packets and resume actions" {
+    let b: Vec<u8> = []
+    b.push_bytes(b"+$g#67\x03$m10,2#")
+    assert fc.gdb.take(mut b) == .Packet(b"g".to_vec())
+    assert fc.gdb.take(mut b) == .Interrupt
+    assert fc.gdb.take(mut b) == .Nothing
+    b.push_bytes(b"2c$g#00")
+    assert fc.gdb.take(mut b) == .Packet(b"m10,2".to_vec())
+    assert fc.gdb.take(mut b) == .Damaged
+    let (step, go, hold) = (fc.gdb.Action.Step, fc.gdb.Action.Continue, fc.gdb.Action.Hold)
+    assert fc.gdb.actions(b"vCont;s:2;c", 3) == [go, step, go]
+    assert fc.gdb.actions(b"vCont;s:1", 2) == [step, hold]
+    assert fc.gdb.actions(b"vCont;C05:2;c:-1", 2) == [go, go]
+}

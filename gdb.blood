@@ -1,0 +1,426 @@
+/// A GDB server for the guest, from `gdb/`. It speaks the remote serial protocol on a Unix socket
+/// and runs on the event loop. A vCPU that hits a breakpoint stops all of them; GDB sees each vCPU as a
+/// thread, numbered from 1.
+namespace fc.gdb
+
+const GET_REGS: u64 = 0x8090ae81
+const SET_GUEST_DEBUG: u64 = 0x4048ae9b
+const TRANSLATE: u64 = 0xc018ae85
+
+const ENABLE: u32 = 1
+const STEP: u32 = 2
+const USE_BREAKPOINTS: u32 = 0x30000
+const INJECT_DEBUG: u32 = 0x40000
+const INJECT_BREAKPOINT: u32 = 0x80000
+/// Exact breakpoints, and the bit that is always 1.
+const DR7: u64 = 0x600
+const MAX_HARDWARE: u64 = 4
+const INT3: u8 = 0xcc
+const PAGE: u64 = 4096
+const MAX_PACKET: u64 = 16384
+
+const TARGET: str = "<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target version=\"1.0\"><architecture>i386:x86-64</architecture></target>"
+
+/// Where GDB's registers rax to r15 and rip are in `struct kvm_regs`: KVM has rsp before rbp.
+const ORDER: [u64; 17] = [0, 1, 2, 3, 4, 5, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+/// Where cs, ss, ds, es, fs and gs are in `struct kvm_sregs`, in units of `struct kvm_segment`.
+const SEGMENTS: [u64; 6] = [0, 5, 1, 2, 3, 4]
+
+pub struct Server {
+    /// -1 when there is none.
+    listener: i32 = -1, conn: i32 = -1, polled: u64 = 0,
+    buf: Vec<u8> = [], scratch: fc.sys.Raw,
+    /// GDB asked for no acknowledgements.
+    quiet: bool = false,
+    /// The vCPU that commands are about.
+    current: u64 = 0,
+    running: bool = false,
+    hardware: Vec<u64> = [],
+    /// The guest physical address of each software breakpoint, and the byte it replaced.
+    software: Vec<(u64, u8)> = [],
+    stepping: Vec<bool> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Hold, Continue, Step }
+
+/// A server for whoever connects to `listener`; -1 is for none.
+pub fn new(listener: i32, vcpus: u64) -> Server needs { fc.sys.Sys } fails { fc.sys.Error } {
+    Server { listener, scratch: fc.sys.alloc(MAX_PACKET)?, stepping: Vec.filled(vcpus, false) }
+}
+
+fn hex(mut out: Vec<u8>, b: u8) {
+    for d in [b >> 4, b & 15] { out.push(if d < 10 { '0' + d } else { 'a' + (d - 10) }) }
+}
+
+fn digit(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+/// Reads a hexadecimal number at `at`; answers it and where it ends.
+pub fn number(p: [u8], at: u64) -> (u64, u64) {
+    let v: u64 = 0
+    let i = at
+    while i < p.len() {
+        let .Some(d) = digit(p[i]) else { break }
+        v = (v << 4) | d
+        i += 1
+    }
+    (v, i)
+}
+
+/// The bytes that the hexadecimal digits from `at` on spell.
+fn bytes(p: [u8], at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = at
+    while i + 1 < p.len() {
+        let .Some(h) = digit(p[i]) else { break }
+        let .Some(l) = digit(p[i + 1]) else { break }
+        out.push((h * 16 + l).to_u8())
+        i += 2
+    }
+    out
+}
+
+/// What GDB sent next.
+@derive(Eq, Show)
+pub enum Input { Nothing, Interrupt, Damaged, Packet(Vec<u8>) }
+
+/// Takes the next packet or interrupt out of `buf`.
+pub fn take(mut buf: Vec<u8>) -> Input {
+    while buf.len() > 0 && buf[0] != '$' {
+        let c = buf[0]
+        buf.consume(1)
+        if c == 3 { return .Interrupt }
+    }
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != '#' { end += 1 }
+    if end + 3 > buf.len() { return .Nothing }
+    let body = buf[1..end].to_vec()
+    let (sum, _) = number(buf[0..end + 3], end + 1)
+    buf.consume(end + 3)
+    let want: u8 = 0
+    for b in body { want = want.wrapping_add(b) }
+    if want.to_u64() == sum { .Packet(body) } else { .Damaged }
+}
+
+fn starts(p: [u8], with: str) -> bool {
+    let w = std.bytes.of_str(with)
+    p.len() >= w.len() && p[0..w.len()] == w
+}
+
+fn put(fd: i32, data: [u8]) needs { fc.sys.Sys } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = fc.sys.Sys.write(fd, data[at..data.len()]) ?? -1
+        if n <= 0 { return }
+        at += n.to_u64()
+    }
+}
+
+fn Server.send(s: Server, body: [u8]) needs { fc.sys.Sys } {
+    let out: Vec<u8> = ['$']
+    out.push_bytes(body)
+    let sum: u8 = 0
+    for b in body { sum = sum.wrapping_add(b) }
+    out.push('#')
+    hex(mut out, sum)
+    put(s.conn, out)
+}
+
+fn Server.say(s: Server, body: str) needs { fc.sys.Sys } { s.send(std.bytes.of_str(body)) }
+
+// --- The guest's state ---
+
+/// The guest physical address behind a virtual one, as vCPU `cpu` sees it now.
+fn Server.physical(s: Server, vm: fc.vmm.Vm, cpu: u64, gva: u64) -> Option<u64> needs { fc.sys.Sys, std.Unsafe } {
+    let b = s.scratch.sub(0, 24)
+    b.put64(0, gva)
+    for i in 1..3 { b.put64(i * 8, 0) }
+    if (fc.sys.Sys.ioctl(vm.vcpus[cpu].fd, TRANSLATE, b.addr) ?? -1) != 0 || b.get8(16) == 0 { return .None }
+    .Some(b.get64(8))
+}
+
+/// The host windows onto `len` bytes at a guest virtual address, up to the first that is not there.
+fn Server.windows(s: Server, vm: fc.vmm.Vm, gva: u64, len: u64) -> Vec<fc.sys.Raw> needs { fc.sys.Sys, std.Unsafe } {
+    let out: Vec<fc.sys.Raw> = []
+    let at = gva
+    let left = len
+    while left > 0 {
+        let n = std.num.min(left, PAGE - at % PAGE)
+        let .Some(gpa) = s.physical(vm, s.current, at) else { return out }
+        try { out.push(vm.mem.window(gpa, n)?) } catch { fc.mem.BadAddress { .. } => return out }
+        at = at.wrapping_add(n)
+        left -= n
+    }
+    out
+}
+
+fn Server.regs(s: Server, vm: fc.vmm.Vm, cpu: u64) -> fc.sys.Raw needs { fc.sys.Sys, std.Unsafe } {
+    let b = s.scratch.sub(1024, 144)
+    if (fc.sys.Sys.ioctl(vm.vcpus[cpu].fd, GET_REGS, b.addr) ?? -1) != 0 { b.clear() }
+    b
+}
+
+/// The registers in GDB's order: the general ones, rip, eflags, and the segment selectors.
+fn Server.read_registers(s: Server, vm: fc.vmm.Vm) -> Vec<u8> needs { fc.sys.Sys, std.Unsafe } {
+    let r = s.regs(vm, s.current)
+    let raw: Vec<u8> = []
+    for i in ORDER { raw.push_u64_le(r.get64(i * 8)) }
+    raw.push_u32_le(r.get32(136))
+    let segments = s.scratch.sub(2048, 312)
+    if (fc.sys.Sys.ioctl(vm.vcpus[s.current].fd, fc.kvm.GET_SREGS, segments.addr) ?? -1) != 0 { segments.clear() }
+    for i in SEGMENTS { raw.push_u32_le(segments.get16(i * 24 + 12).to_u32()) }
+    let out: Vec<u8> = []
+    for b in raw { hex(mut out, b) }
+    out
+}
+
+/// Sets registers from `first` on, as far as `data` goes. Segment selectors are left alone.
+fn Server.write_registers(s: Server, vm: fc.vmm.Vm, first: u64, data: [u8]) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let r = s.regs(vm, s.current)
+    let at: u64 = 0
+    for n in first..18 {
+        let size: u64 = if n == 17 { 4 } else { 8 }
+        if at + size > data.len() { break }
+        if n == 17 { r.put64(136, std.bytes.load_u32_le(data, at).to_u64()) } else { r.put64(ORDER[n] * 8, std.bytes.load_u64_le(data, at)) }
+        at += size
+    }
+    (fc.sys.Sys.ioctl(vm.vcpus[s.current].fd, fc.kvm.SET_REGS, r.addr) ?? -1) == 0
+}
+
+/// Gives vCPU `cpu` its breakpoints, and an exception to take if `inject` is not 0.
+fn Server.arm(s: Server, vm: fc.vmm.Vm, cpu: u64, inject: u32) needs { fc.sys.Sys, std.Unsafe } {
+    // struct kvm_guest_debug: the control word, then DR0 to DR7.
+    let b = s.scratch.sub(0, 72)
+    b.clear()
+    b.put32(0, ENABLE | USE_BREAKPOINTS | inject | (if s.stepping[cpu] { STEP } else { 0 }))
+    let dr7 = DR7
+    for i in 0..s.hardware.len() {
+        b.put64(8 + i * 8, s.hardware[i])
+        dr7 |= 2 << (i * 2)
+    }
+    b.put64(64, dr7)
+    let _ = fc.sys.Sys.ioctl(vm.vcpus[cpu].fd, SET_GUEST_DEBUG, b.addr) ?? -1
+}
+
+// --- Stopping and going on ---
+
+fn Server.resume(mut s: Server, vm: fc.vmm.Vm, actions: Vec<Action>) needs { fc.sys.Sys, std.Unsafe } {
+    for i in 0..actions.len() {
+        s.stepping[i] = actions[i] == .Step
+        vm.gate.held[i].store(actions[i] == .Hold, .SeqCst)
+        s.arm(vm, i, 0)
+    }
+    s.running = true
+    vm.resume()
+}
+
+fn Server.stopped(mut s: Server, cpu: u64, signal: str, why: str) needs { fc.sys.Sys } {
+    s.running = false
+    s.current = cpu
+    let out = "T${signal}thread:"
+    let id: Vec<u8> = []
+    hex(mut id, (cpu + 1).to_u8())
+    out.push(std.bytes.to_str(id) ?? "0")
+    s.say("$out;$why")
+}
+
+/// Why vCPU `cpu` stopped, if that is GDB's concern: otherwise the guest set the breakpoint.
+fn Server.reason(s: Server, vm: fc.vmm.Vm, cpu: u64) -> Option<str> needs { fc.sys.Sys, std.Unsafe } {
+    if s.stepping[cpu] { return .Some("") }
+    let rip = s.regs(vm, cpu).get64(128)
+    if s.physical(vm, cpu, rip) is .Some(gpa) {
+        for (at, _) in s.software { if at == gpa { return .Some("swbreak:;") } }
+    }
+    for at in s.hardware { if at == rip { return .Some("hwbreak:;") } }
+    .None
+}
+
+/// Deals with the vCPUs that ran into something.
+fn Server.look(mut s: Server, vm: fc.vmm.Vm) needs { fc.sys.Sys, std.Unsafe } {
+    let hits: Vec<u64> = []
+    for i in 0..vm.vcpus.len() { if vm.gate.hits[i].load(.SeqCst) != 0 { hits.push(i) } }
+    if hits.len() == 0 { return }
+    vm.pause()
+    // Others may have hit something on the way to the gate. Those not reported will do so again.
+    for i in 0..vm.vcpus.len() {
+        let hit = vm.gate.hits[i].swap(0, .SeqCst)
+        if hit == 0 { continue }
+        if s.running {
+            if s.reason(vm, i) is .Some(why) { s.stopped(i, "05", why); continue }
+        }
+        if s.reason(vm, i) is .None { s.arm(vm, i, if hit == 2 { INJECT_DEBUG } else { INJECT_BREAKPOINT }) }
+    }
+    if s.running { vm.resume() }
+}
+
+fn Server.set_breakpoint(mut s: Server, vm: fc.vmm.Vm, p: [u8]) -> str needs { fc.sys.Sys, std.Unsafe } {
+    let add = p[0] == 'Z'
+    if p.len() < 4 || p[1] > '1' { return "" }
+    let (gva, _) = number(p, 3)
+    if p[1] == '1' {
+        let list: Vec<u64> = []
+        for h in s.hardware { if h != gva { list.push(h) } }
+        if add { if list.len() == MAX_HARDWARE { return "E01" }; list.push(gva) }
+        s.hardware = move list
+        return "OK"
+    }
+    let .Some(gpa) = s.physical(vm, s.current, gva) else { return "E01" }
+    let w = s.windows(vm, gva, 1)
+    if w.len() == 0 { return "E01" }
+    let list: Vec<(u64, u8)> = []
+    let known = false
+    for (at, old) in s.software {
+        if at != gpa { list.push((at, old)); continue }
+        known = true
+        if add { list.push((at, old)) } else { w[0].put8(0, old) }
+    }
+    if add && !known { list.push((gpa, w[0].get8(0))); w[0].put8(0, INT3) }
+    s.software = move list
+    "OK"
+}
+
+/// Reads the actions of a `vCont` packet: for each vCPU, the first that names it or names none.
+pub fn actions(p: [u8], vcpus: u64) -> Vec<Action> {
+    let out: Vec<Action> = Vec.filled(vcpus, Action.Hold)
+    let set: Vec<bool> = Vec.filled(vcpus, false)
+    let i: u64 = 0
+    while i < p.len() {
+        if p[i] != ';' { i += 1; continue }
+        if i + 1 >= p.len() { break }
+        let kind = if p[i + 1] == 's' || p[i + 1] == 'S' { Action.Step } else { Action.Continue }
+        i += 2
+        while i < p.len() && p[i] != ';' && p[i] != ':' { i += 1 }
+        let who: Option<u64> = .None
+        if i + 1 < p.len() && p[i] == ':' && p[i + 1] != '-' { let (id, _) = number(p, i + 1); if id > 0 { who = .Some(id - 1) } }
+        for n in 0..vcpus {
+            if !set[n] && (who is .None || who == .Some(n)) { out[n] = kind; set[n] = true }
+        }
+    }
+    out
+}
+
+// --- Commands ---
+
+fn Server.threads(vcpus: u64) -> str {
+    let out: Vec<u8> = ['m']
+    for i in 0..vcpus { if i > 0 { out.push(',') }; hex(mut out, (i + 1).to_u8()) }
+    std.bytes.to_str(out) ?? "l"
+}
+
+/// Answers one packet; false if GDB is done with the guest.
+fn Server.command(mut s: Server, vm: fc.vmm.Vm, p: [u8]) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    let n = vm.vcpus.len()
+    if p.len() == 0 { s.say(""); return true }
+    match p[0] {
+        '?' => s.stopped(s.current, "05", ""),
+        'g' => s.send(s.read_registers(vm)),
+        'G' => s.say(if s.write_registers(vm, 0, bytes(p, 1)) { "OK" } else { "E01" }),
+        'P' => {
+            let (which, end) = number(p, 1)
+            s.say(if which < 18 && s.write_registers(vm, which, bytes(p, end + 1)) { "OK" } else { "E01" })
+        },
+        'm' => {
+            let (at, end) = number(p, 1)
+            let (len, _) = number(p, end + 1)
+            let out: Vec<u8> = []
+            for w in s.windows(vm, at, std.num.min(len, MAX_PACKET / 2 - 8)) { for b in w.to_vec() { hex(mut out, b) } }
+            if out.len() == 0 { s.say("E01") } else { s.send(out) }
+        },
+        'M' => {
+            let (at, end) = number(p, 1)
+            let (len, colon) = number(p, end + 1)
+            let data = bytes(p, colon + 1)
+            let w = s.windows(vm, at, len)
+            if data.len() != len || fc.virtio.total_len(w) != len { s.say("E01") } else {
+                let done: u64 = 0
+                for r in w { r.put_bytes(0, data[done..done + r.len]); done += r.len }
+                s.say("OK")
+            }
+        },
+        'Z' | 'z' => { let r = s.set_breakpoint(vm, p); s.say(r) },
+        'H' => {
+            if p.len() > 2 && p[1] == 'g' && p[2] != '-' { let (id, _) = number(p, 2); if id > 0 && id <= n { s.current = id - 1 } }
+            s.say("OK")
+        },
+        'T' => { let (id, _) = number(p, 1); s.say(if id > 0 && id <= n { "OK" } else { "E01" }) },
+        'c' => s.resume(vm, Vec.filled(n, Action.Continue)),
+        's' => { let a: Vec<Action> = Vec.filled(n, Action.Hold); a[s.current] = .Step; s.resume(vm, a) },
+        'D' => { s.say("OK"); return false },
+        'k' => return false,
+        'v' => {
+            if starts(p, "vCont?") { s.say("vCont;c;C;s;S") }
+            else if starts(p, "vCont;") { s.resume(vm, actions(p, n)) }
+            else if starts(p, "vKill") { s.say("OK"); return false }
+            else { s.say("") }
+        },
+        'Q' => { if starts(p, "QStartNoAckMode") { s.say("OK"); s.quiet = true } else { s.say("") } },
+        'q' => {
+            if starts(p, "qSupported") { s.say("PacketSize=4000;QStartNoAckMode+;vContSupported+;swbreak+;hwbreak+;qXfer:features:read+") }
+            else if starts(p, "qXfer:features:read:target.xml:") {
+                let (at, end) = number(p, 31)
+                let (len, _) = number(p, end + 1)
+                let from = std.num.min(at, TARGET.len())
+                let to = std.num.min(from + std.num.min(len, 4096), TARGET.len())
+                let out: Vec<u8> = [if to < TARGET.len() { 'm' } else { 'l' }]
+                out.push_bytes(std.bytes.of_str(TARGET)[from..to])
+                s.send(out)
+            }
+            else if starts(p, "qfThreadInfo") { s.say(Server.threads(n)) }
+            else if starts(p, "qsThreadInfo") { s.say("l") }
+            else if starts(p, "qThreadExtraInfo,") {
+                let (id, _) = number(p, 17)
+                let out: Vec<u8> = []
+                for b in std.bytes.of_str("vCPU ${if id > 0 { id - 1 } else { 0 }}") { hex(mut out, b) }
+                s.send(out)
+            }
+            else if starts(p, "qC") { let id: Vec<u8> = ['Q', 'C']; hex(mut id, (s.current + 1).to_u8()); s.send(id) }
+            else if starts(p, "qAttached") { s.say("1") }
+            else { s.say("") }
+        },
+        _ => s.say(""),
+    }
+    true
+}
+
+// --- The event loop's side ---
+
+pub fn Server.is_on(s: Server) -> bool { s.listener >= 0 || s.conn >= 0 }
+
+pub fn Server.watch(mut s: Server, mut p: fc.sys.PollSet) needs { std.Unsafe } {
+    if s.is_on() { s.polled = p.add(if s.conn >= 0 { s.conn } else { s.listener }, fc.sys.POLLIN) }
+}
+
+/// Serves GDB; false once it has let go of the guest, which then ends, as in Firecracker.
+pub fn Server.serve(mut s: Server, vm: fc.vmm.Vm, p: fc.sys.PollSet) -> bool needs { fc.sys.Sys, std.Unsafe } {
+    if !s.is_on() { return true }
+    let ready = p.ready(s.polled) != 0
+    if s.conn < 0 {
+        if ready { s.conn = fc.sys.Sys.accept4(s.listener, 0, 0, 0x80000) ?? -1 }
+        return true
+    }
+    if s.running { s.look(vm) }
+    if !ready { return true }
+    let n = fc.sys.Sys.read(s.conn, s.scratch.addr, s.scratch.len) ?? -1
+    if n <= 0 { return false }
+    s.buf.push_bytes(s.scratch.sub(0, n.to_u64()).to_vec())
+    loop {
+        let next = take(mut s.buf)
+        match next {
+            .Nothing => return true,
+            .Interrupt => { if s.running { vm.pause(); s.stopped(0, "02", "") } },
+            .Damaged => { if !s.quiet { put(s.conn, "-") } },
+            .Packet(body) => {
+                if !s.quiet { put(s.conn, "+") }
+                if !s.command(vm, body) { return false }
+            },
+        }
+    }
+}
+
+/// Tells GDB that the guest has ended.
+pub fn Server.farewell(s: Server) needs { fc.sys.Sys } { if s.conn >= 0 { s.say("W00") } }

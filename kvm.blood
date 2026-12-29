@@ -40,6 +40,7 @@ pub const GET_MSRS: u64 = 0xc008ae88
 pub const REQUIRED_CAPS: [u64; 14] = [0, 3, 4, 7, 14, 32, 33, 35, 36, 39, 41, 50, 55, 56]
 
 pub const EXIT_IO: u32 = 2
+pub const EXIT_DEBUG: u32 = 4
 pub const EXIT_HLT: u32 = 5
 pub const EXIT_MMIO: u32 = 6
 pub const EXIT_SHUTDOWN: u32 = 8
