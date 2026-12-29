@@ -52,7 +52,7 @@ fn number(s: str) -> u32 fails { fc.sys.Error } {
     n.to_u32()
 }
 
-const REGISTERS: [str; 4] = ["eax", "ebx", "ecx", "edx"]
+pub const REGISTERS: [str; 4] = ["eax", "ebx", "ecx", "edx"]
 
 pub fn read(j: std.json.Cursor) -> Template fails { std.json.Bad, fc.sys.Error } {
     fc.config.known(j, ["kvm_capabilities", "cpuid_modifiers", "msr_modifiers"])?
@@ -106,7 +106,7 @@ const CASCADE_LAKE: u32 = 0x50657
 const ICE_LAKE: u32 = 0x606a6
 const MILAN: u32 = 0xa00f11
 const INTEL: u32 = 0x756e6547
-const AMD: u32 = 0x68747541
+pub const AMD: u32 = 0x68747541
 
 /// The built-in template `name`, whatever the host.
 pub fn built_in(name: str) -> Template fails { fc.sys.Error } {

@@ -36,11 +36,17 @@ filters, but nobody has audited it: do not use it to isolate untrusted code.
   limits, daemonizing. In a user namespace it mounts the host's device nodes, because it cannot make any
 - A GDB server for the guest (`gdb_socket_path` in the machine configuration), always built in. The guest
   waits at its first instruction until a debugger connects, and ends when it leaves
+- The helper programs, which are this program under other names, like the jailer: `snapshot-editor`
+  (`edit-memory rebase` and `info-vmstate`), `rebase-snap`, and `cpu-template-helper`. The last looks at a vCPU
+  without starting a guest, so it needs no mock kernel; a full dump may name topology leaves that KVM itself does
+  not have, which a template cannot set
 - `--config-file`, with or without `--no-api`. Fields that are not supported are refused, not ignored
 
 ## Not ported yet
 
-aarch64. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
+aarch64, device passthrough (`/device-passthrough`), and Nitro enclaves (`/enclave`): the last two need hardware
+that was not at hand. Firecracker's development tools for Rust (`clippy-tracing`, `log-instrument`) have no use
+here. Guest-initiated I/O runs on the vCPU thread, not on a device thread.
 
 ## Build and run
 
@@ -74,7 +80,7 @@ sudo build/static/jailer --id vm-1 --exec-file build/static/firecracker --uid 12
 `blood test` runs the unit tests. `tests/boot.sh` boots real guests, `tests/api.sh` drives one through the API
 with every device attached, `tests/snapshot.sh` saves and restores one, `tests/shape.sh`
 covers CPU templates and kinds of memory, `tests/memory.sh` pmem, hotplug, hinting and reporting,
-`tests/disk.sh` the block device's options, `tests/pci.sh` PCI and hot-plug, `tests/gdb.sh` debugging, and `tests/jail.sh` boots one in a jail.
+`tests/disk.sh` the block device's options, `tests/pci.sh` PCI and hot-plug, `tests/gdb.sh` debugging, `tests/tools.sh` the helper programs, and `tests/jail.sh` boots one in a jail.
 No test needs root, so two things the jailer does are untested: making device nodes and writing cgroup limits. Nor has
 anything run on an AMD host, on 2 MiB pages, or with a built-in CPU template: those need hardware or root.
 The tests read kernels and a root filesystem from `$GUEST_DIR`, using the images in Firecracker's CI bucket (see

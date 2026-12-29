@@ -482,3 +482,31 @@ test "GDB packets and resume actions" {
     assert fc.gdb.actions(b"vCont;s:1", 2) == [step, hold]
     assert fc.gdb.actions(b"vCont;C05:2;c:-1", 2) == [go, go]
 }
+
+test "tools: arguments and file names" {
+    let o = fc.tools.options(["t", "-p", "a", "b", "--suffix="], 1, ["paths", "suffix"], "paths")?
+    assert o == [("paths", ["a", "b"]), ("suffix", [""])]
+    assert (fc.tools.options(["--suffix", "a", "b"], 0, ["suffix"], "") ?? []).len() == 0
+    assert (fc.tools.options(["--nope", "a"], 0, ["suffix"], "") ?? []).len() == 0
+    assert fc.tools.suffixed("a.b/c.json", "_s") == "a.b/c_s.json"
+    assert fc.tools.suffixed("a.b/.c", "_s") == "a.b/.c_s"
+    assert fc.tools.suffixed("c", "") == "c"
+}
+
+fn sample_template(ebx: str, msr: str) -> Vec<fc.tools.Item> fails { fc.sys.Error } {
+    fc.tools.items(fc.template.parse("{\"cpuid_modifiers\":[{\"leaf\":\"0x7\",\"subleaf\":\"0x0\",\"flags\":1,\"modifiers\":[{\"register\":\"ebx\",\"bitmap\":\"$ebx\"},{\"register\":\"eax\",\"bitmap\":\"0b1\"}]}],\"msr_modifiers\":[{\"addr\":\"$msr\",\"bitmap\":\"0b1\"}]}")?)
+}
+
+test "tools: strip and verify templates" {
+    let both = fc.tools.strip([sample_template("0b1010", "0x10")?, sample_template("0b1x00", "0x11")?])
+    // What is alike goes; a register that differs keeps the bits that do; an MSR only one has stays.
+    assert both[0].len() == 2 && both[0][0].mask == 2 && both[0][0].value & 2 == 2 && both[0][1].leaf == 0x10
+    assert both[1].len() == 2 && both[1][0].mask == 2 && both[1][0].value & 2 == 0 && both[1][1].leaf == 0x11
+    assert fc.tools.items(fc.template.parse(fc.tools.json(both[0], ""))?).len() == 2
+    fc.tools.verify(sample_template("0bx0", "0x10")?, sample_template("0b1010", "0x10")?)?
+    let why = ""
+    try { fc.tools.verify(sample_template("0b11", "0x10")?, sample_template("0b10", "0x10")?)? } catch { fc.sys.Error { what } => { why = what } }
+    assert why.starts_with("Value for leaf=0x7, subleaf=0x0, flags=0b1, register=ebx mismatched.") && why.ends_with(" ^")
+    try { fc.tools.verify(sample_template("0b1", "0x10")?, sample_template("0b1", "0x11")?)? } catch { fc.sys.Error { what } => { why = what } }
+    assert why == "index=0x10 not found in CPU configuration."
+}

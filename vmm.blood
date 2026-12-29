@@ -253,6 +253,25 @@ pub fn Devices.released(d: Devices) -> Vec<(str, str)> {
     out
 }
 
+/// A vCPU as `c` describes it, for looking at: its KVM, and its own descriptor. Only the kernel is
+/// loaded, if there is one: its boot protocol sets some registers.
+pub fn sample(c: fc.config.Config) -> (i32, i32) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    let kvm = fc.sys.open("/dev/kvm", fc.sys.O_RDWR)?
+    let offered = fc.cpuid.supported(kvm)?
+    let template = c.template(offered)?
+    let cpuid = fc.cpuid.templated(offered, template)?
+    let vm = setup_vm(kvm, template.caps)?
+    let entry = fc.cpu.Entry { addr: fc.layout.HIMEM_START, protocol: .Linux64 }
+    if c.kernel != "" {
+        let m = fc.mem.GuestMemory.allocate(c.memory_ranges(), c.hot_slot(), false, "None", false)?
+        entry = fc.loader.load(m, c.kernel)?.entry
+    }
+    let vcpu = fc.sys.ioctl(vm, fc.kvm.CREATE_VCPU, 0, "cannot create a vCPU")?
+    fc.cpu.set_cpuid(vcpu, fc.cpuid.normalize(cpuid, 0, c.vcpus.to_u32(), c.smt))?
+    fc.cpu.configure(vcpu, entry, fc.cpu.templated_msrs(vcpu, template)?)?
+    (kvm, vcpu)
+}
+
 /// Builds the microVM `c` describes, ready to run.
 pub fn build(c: fc.config.Config) -> Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
     if c.kernel == "" { fail fc.sys.Error { what: "Cannot start microvm without kernel configuration." } }

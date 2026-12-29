@@ -1,0 +1,442 @@
+/// Firecracker's helper programs, which this program is when called by their names: `snapshot-editor`,
+/// `rebase-snap` and `cpu-template-helper`, from the `src/` directories of the same names.
+namespace fc.tools
+
+const SEEK_DATA: i32 = 3
+const SEEK_HOLE: i32 = 4
+const ENXIO: i32 = 6
+const CHUNK: u64 = 1048576
+
+const REBASE_USAGE: str = """
+    usage: rebase-snap --base-file FILE --diff-file FILE
+
+    Copies what a differential memory snapshot holds onto a base file.
+    This tool is deprecated: use snapshot-editor.
+
+    """
+
+const EDITOR_USAGE: str = """
+    usage: snapshot-editor edit-memory rebase --memory-path FILE --diff-path FILE
+           snapshot-editor info-vmstate version|vcpu-states|vm-state --vmstate-path FILE
+
+    edit-memory rebase    copy what a differential memory snapshot holds onto a base file
+    info-vmstate          print the format version of a state file, its vCPUs, or all of it
+
+    """
+
+const TEMPLATE_USAGE: str = """
+    usage: cpu-template-helper template dump [--config FILE] [--template FILE] [--output FILE]
+           cpu-template-helper template strip --paths FILE FILE... [--suffix SUFFIX]
+           cpu-template-helper template verify [--config FILE] [--template FILE]
+           cpu-template-helper fingerprint dump [--config FILE] [--template FILE] [--output FILE]
+           cpu-template-helper fingerprint compare --prev FILE --curr FILE [--filters FIELD...]
+
+    template dump          write the CPU a guest gets as a custom template (default cpu_config.json)
+    template strip         write the templates without what they share, to files with a suffix
+                           (default _stripped; '' overwrites them)
+    template verify        check that a guest gets what its template says
+    fingerprint dump       write that CPU and the host's versions (default fingerprint.json)
+    fingerprint compare    show how two fingerprints differ, in all fields or those given:
+                           firecracker_version kernel_version microcode_version bios_version
+                           bios_revision guest_cpu_config
+
+    """
+
+fn error(what: str) -> fc.sys.Error { fc.sys.Error { what: what.clone() } }
+
+// --- Arguments ---
+
+/// Reads `--name value...` arguments from `at` on. `names` are those allowed, without the dashes; each
+/// also goes by its first letter. Only the one called `list` takes several values.
+pub fn options(args: Vec<str>, at: u64, names: Vec<str>, list: str) -> Vec<(str, Vec<str>)> fails { fc.sys.Error } {
+    let out: Vec<(str, Vec<str>)> = []
+    let i = at
+    while i < args.len() {
+        let given = args[i].clone()
+        let values: Vec<str> = []
+        if given.starts_with("--") && given.contains("=") {
+            let p = std.text.split_once(given, "=") ?? { fail error("bad argument $given") }
+            given = p.before.clone()
+            values.push(p.after.clone())
+        }
+        let name = ""
+        for n in names { if given == "--$n" || given == "-${n[0..1]}" { name = n.clone() } }
+        if name == "" { fail error("unknown argument $given") }
+        i += 1
+        while i < args.len() && !args[i].starts_with("-") && (values.len() == 0 || name == list) { values.push(args[i].clone()); i += 1 }
+        if values.len() == 0 { fail error("argument $given needs a value") }
+        for (n, _) in out { if n == name { fail error("argument $given was given twice") } }
+        out.push((name, values))
+    }
+    out
+}
+
+fn value(o: Vec<(str, Vec<str>)>, name: str) -> Option<str> {
+    for (n, v) in o { if n == name { return .Some(v[0].clone()) } }
+    .None
+}
+
+fn needed(o: Vec<(str, Vec<str>)>, name: str) -> str fails { fc.sys.Error } {
+    value(o, name) ?? { fail error("argument --$name is required") }
+}
+
+// --- Snapshots ---
+
+/// Where the next data (or hole) of a file starts from `at` on; none past the last.
+fn seek(fd: i32, at: u64, whence: i32) -> Option<u64> needs { fc.sys.Sys } fails { fc.sys.Error } {
+    try { return .Some(fc.sys.Sys.lseek(fd, at.to_i64(), whence)?.to_u64()) } catch {
+        std.os.Errno { code } => {
+            if code == ENXIO { return .None }
+            fail error("cannot look for data in the diff file: ${std.os.Errno { code }.message()}")
+        },
+    }
+}
+
+/// Copies the parts of `diff` that are not holes over the same parts of `base`.
+fn rebase(base: str, diff: str) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let to = fc.sys.open(base, fc.sys.O_RDWR)?
+    let from = fc.sys.open(diff, fc.sys.O_RDONLY)?
+    let buf = fc.sys.alloc(CHUNK)?
+    let at: u64 = 0
+    loop {
+        let .Some(start) = seek(from, at, SEEK_DATA)? else { return }
+        at = start
+        // A file ends in a hole, if only an empty one.
+        let end = seek(from, start, SEEK_HOLE)? ?? start
+        while at < end {
+            let part = buf.sub(0, std.num.min(CHUNK, end - at))
+            if !fc.sys.read_exact(from, part, at) { fail error("cannot read $diff") }
+            if !fc.sys.write_exact(to, part, at) { fail error("cannot write $base") }
+            at += part.len
+        }
+    }
+}
+
+fn rebase_snap(args: Vec<str>) -> str needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let o = options(args, 0, ["base-file", "diff-file"], "")?
+    rebase(needed(o, "base-file")?, needed(o, "diff-file")?)?
+    "This tool is deprecated and will be removed in the future. Please use 'snapshot-editor' instead.\n"
+}
+
+fn snapshot_editor(args: Vec<str>) -> str needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if args.len() < 2 { fail error("a command is missing: see snapshot-editor --help") }
+    match "${args[0]} ${args[1]}" {
+        "edit-memory rebase" => {
+            let o = options(args, 2, ["memory-path", "diff-path"], "")?
+            rebase(needed(o, "memory-path")?, needed(o, "diff-path")?)?
+            ""
+        },
+        "info-vmstate version" => { let v = fc.snapshot.version(needed(options(args, 2, ["vmstate-path"], "")?, "vmstate-path")?)?; "v$v\n" },
+        "info-vmstate vcpu-states" => fc.snapshot.describe(needed(options(args, 2, ["vmstate-path"], "")?, "vmstate-path")?, false)?,
+        "info-vmstate vm-state" => fc.snapshot.describe(needed(options(args, 2, ["vmstate-path"], "")?, "vmstate-path")?, true)?,
+        _ => fail error("unknown command ${args[0]} ${args[1]}: see snapshot-editor --help"),
+    }
+}
+
+// --- CPU templates ---
+
+/// One register a template sets: a CPUID register, or an MSR, whose number is in `leaf`.
+@derive(Copy, Eq, Show)
+pub struct Item { leaf: u32, subleaf: u32 = 0, flags: u32 = 0, register: u8, mask: u64, value: u64 }
+
+const MSR: u8 = 4
+
+/// The MSRs a dump leaves out, as (first, count): those KVM may refuse to read (the PMU, nested
+/// virtualization, Hyper-V), then those that depend on time or that a guest cannot use.
+const HIDDEN_MSRS: [(u32, u32); 28] = [
+    (0x309, 4), (0x38d, 4), (0xc1, 8), (0x186, 8), (0x17b, 1), (0x480, 18), (0x40000000, 4), (0x40000010, 1),
+    (0x40000020, 4), (0x40000080, 1), (0x40000073, 1), (0x400000b0, 1), (0x400000f1, 5), (0x400000ff, 1),
+    (0x40000100, 6), (0x40000106, 3), (0x40000118, 1),
+    (0x10, 1), (0x6e0, 1), (0x17a, 1), (0x4d0, 1), (0x345, 1), (0x3f1, 2), (0x600, 1), (0xc0010000, 4),
+    (0xc0010004, 4), (0xc0010200, 12), (0xc0000300, 4),
+]
+const ARCH_CAPABILITIES: u32 = 0x10a
+
+fn Item.is_like(a: Item, b: Item) -> bool {
+    a.leaf == b.leaf && a.subleaf == b.subleaf && a.flags == b.flags && a.register == b.register
+}
+
+fn find(list: Vec<Item>, like: Item) -> Option<u64> {
+    for i in 0..list.len() { if list[i].is_like(like) { return .Some(i) } }
+    .None
+}
+
+/// Where an item sorts: CPUID before MSRs, then by number.
+fn place(i: Item) -> str {
+    let out = if i.register == MSR { "1" } else { "0" }
+    for n in [i.leaf, i.subleaf, i.flags, i.register.to_u32()] { out.push(std.text.fmt_hex_u64(n.to_u64(), 8)) }
+    out
+}
+
+/// A template's changes, sorted. The last change to a register wins.
+pub fn items(t: fc.template.Template) -> Vec<Item> {
+    let all: Vec<Item> = []
+    for c in t.leaves { all.push(Item { leaf: c.leaf, subleaf: c.subleaf, flags: c.flags, register: c.register, mask: c.mask.to_u64(), value: c.value.to_u64() }) }
+    for c in t.msrs { all.push(Item { leaf: c.msr, register: MSR, mask: c.mask, value: c.value }) }
+    let out: Vec<Item> = []
+    for i in all { if find(out, i) is .Some(n) { out[n] = i } else { out.push(i) } }
+    out.sort_by_key({ i => place(i) })
+    out
+}
+
+fn bitmap(i: Item) -> str {
+    let out = "0b"
+    let bits: u64 = if i.register == MSR { 64 } else { 32 }
+    for n in 0..bits {
+        let bit = bits - 1 - n
+        out.push(if (i.mask >> bit) & 1 == 0 { "x" } else if (i.value >> bit) & 1 == 1 { "1" } else { "0" })
+    }
+    out
+}
+
+fn hex(n: u32) -> str { "0x${std.text.fmt_hex_u64(n.to_u64(), 1)}" }
+
+/// `n` in binary, without leading zeros.
+fn binary(n: u32) -> str {
+    let out = ""
+    for i in 0..32u32 { let bit = (n >> (31 - i)) & 1; if bit == 1 || out != "" || i == 31 { out.push(if bit == 1 { "1" } else { "0" }) } }
+    "0b$out"
+}
+
+/// A list in JSON, with each element on lines of its own, indented by `pad` and two more.
+fn listed(elements: Vec<str>, pad: str) -> str {
+    if elements.len() == 0 { return "[]" }
+    "[\n$pad  ${std.text.join(elements, ",\n$pad  ")}\n$pad]"
+}
+
+/// Sorted `list` as a custom template, in the layout Firecracker writes, for a place indented by `pad`.
+pub fn json(list: Vec<Item>, pad: str) -> str {
+    let leaves: Vec<str> = []
+    let msrs: Vec<str> = []
+    let p = "$pad    "
+    let i: u64 = 0
+    while i < list.len() {
+        let first = list[i]
+        if first.register == MSR {
+            msrs.push("{\n$p  \"addr\": \"${hex(first.leaf)}\",\n$p  \"bitmap\": \"${bitmap(first)}\"\n$p}")
+            i += 1
+            continue
+        }
+        let registers: Vec<str> = []
+        while i < list.len() && list[i].is_like(Item { register: list[i].register, ..first }) && list[i].register != MSR {
+            registers.push("{\n$p      \"register\": \"${fc.template.REGISTERS[list[i].register.to_u64()]}\",\n$p      \"bitmap\": \"${bitmap(list[i])}\"\n$p    }")
+            i += 1
+        }
+        leaves.push("{\n$p  \"leaf\": \"${hex(first.leaf)}\",\n$p  \"subleaf\": \"${hex(first.subleaf)}\",\n$p  \"flags\": ${first.flags},\n$p  \"modifiers\": ${listed(registers, "$p  ")}\n$p}")
+    }
+    "{\n$pad  \"kvm_capabilities\": [],\n$pad  \"cpuid_modifiers\": ${listed(leaves, "$pad  ")},\n$pad  \"msr_modifiers\": ${listed(msrs, "$pad  ")}\n$pad}"
+}
+
+/// Takes out of each template the bits that all of them set alike.
+pub fn strip(templates: Vec<Vec<Item>>) -> Vec<Vec<Item>> {
+    let out: Vec<Vec<Item>> = []
+    for t in templates {
+        let left: Vec<Item> = []
+        for item in t {
+            let i = item
+            let shared = true
+            let differs: u64 = 0
+            // Compared with the first template, as Firecracker does.
+            let .Some(f) = find(templates[0], i) else { left.push(i); continue }
+            let first = templates[0][f]
+            for other in templates {
+                if find(other, i) is .Some(n) { differs |= (other[n].value & other[n].mask) ^ (first.value & first.mask) } else { shared = false }
+            }
+            if !shared { left.push(i); continue }
+            if differs != 0 { i.mask = i.mask & differs; left.push(i) }
+        }
+        out.push(left)
+    }
+    out
+}
+
+/// Fails unless `config` has every bit of `template`.
+pub fn verify(template: Vec<Item>, config: Vec<Item>) fails { fc.sys.Error } {
+    for t in template {
+        let key = if t.register == MSR { "index=${hex(t.leaf)}" }
+            else { "leaf=${hex(t.leaf)}, subleaf=${hex(t.subleaf)}, flags=${binary(t.flags)}, register=${fc.template.REGISTERS[t.register.to_u64()]}" }
+        let .Some(n) = find(config, t) else { fail error("$key not found in CPU configuration.") }
+        let want = Item { mask: std.u64.MAX, value: t.value & t.mask, ..t }
+        let got = Item { mask: std.u64.MAX, value: config[n].value & t.mask, ..t }
+        if want.value == got.value { continue }
+        let marks = ""
+        let bits: u64 = if t.register == MSR { 64 } else { 32 }
+        for b in 0..bits { marks.push(if ((want.value ^ got.value) >> (bits - 1 - b)) & 1 == 1 { "^" } else { " " }) }
+        fail error("Value for $key mismatched.\n* CPU template     : ${bitmap(want)}\n* CPU configuration: ${bitmap(got)}\n* Diff             :   $marks")
+    }
+}
+
+/// The machine to look at: the one in a configuration file, or a small one, with a template on top.
+fn machine(o: Vec<(str, Vec<str>)>) -> fc.config.Config needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let c = fc.config.new("anonymous-instance")
+    if value(o, "config") is .Some(path) { c.load(fc.sys.read_text(path)?)? }
+    if value(o, "template") is .Some(path) { c.set_cpu(fc.sys.read_text(path)?)? }
+    c
+}
+
+/// The CPUID and MSRs the first vCPU of `c` starts with.
+fn dump(c: fc.config.Config) -> Vec<Item> needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    let (kvm, vcpu) = fc.vmm.sample(c)?
+    let t = fc.template.none()
+    let buf = fc.sys.alloc(32768)?
+    buf.put32(0, 256)
+    let _ = fc.sys.ioctl(vcpu, fc.snapshot.GET_CPUID2, buf.addr, "cannot read CPUID")?
+    let amd = false
+    for i in 0..buf.get32(0).to_u64() {
+        let at = 8 + i * 40
+        let leaf = buf.get32(at)
+        if leaf == 0 { amd = buf.get32(at + 16) == fc.template.AMD }
+        for r in 0..4u64 {
+            t.leaves.push(fc.template.LeafChange {
+                leaf, subleaf: buf.get32(at + 4), flags: buf.get32(at + 8), register: r.to_u8(), mask: std.u32.MAX, value: buf.get32(at + 12 + r * 4),
+            })
+        }
+    }
+    buf.put32(0, 4000)
+    let _ = fc.sys.ioctl(kvm, fc.snapshot.GET_MSR_INDEX_LIST, buf.addr, "cannot list MSRs")?
+    let entry = fc.sys.alloc(4096)?
+    for i in 0..buf.get32(0).to_u64() {
+        let msr = buf.get32(4 + i * 4)
+        let hidden = amd && msr == ARCH_CAPABILITIES
+        for (first, count) in HIDDEN_MSRS { if msr >= first && msr - first < count { hidden = true } }
+        if hidden { continue }
+        entry.put64(0, 1)
+        entry.put64(8, msr.to_u64())
+        entry.put64(16, 0)
+        // KVM lists a few MSRs that this vCPU does not have.
+        if (fc.sys.Sys.ioctl(vcpu, fc.kvm.GET_MSRS, entry.addr) ?? 0) == 1 { t.msrs.push(fc.template.MsrChange { msr, mask: std.u64.MAX, value: entry.get64(16) }) }
+    }
+    items(t)
+}
+
+fn write(path: str, text: str) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let fd = fc.sys.open(path, fc.sys.O_RDWR | fc.sys.O_CREAT | fc.sys.O_TRUNC)?
+    defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
+    let buf = fc.sys.alloc(text.len())?
+    defer { let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1 }
+    buf.put_bytes(0, std.bytes.of_str(text))
+    if !fc.sys.write_exact(fd, buf, 0) { fail error("cannot write $path") }
+}
+
+/// `dir/name.ext` with `suffix` before the extension.
+pub fn suffixed(path: str, suffix: str) -> str {
+    let dot = path.len()
+    let i = path.len()
+    // The last dot of the name, unless the name starts with it.
+    while i > 1 && path.byte(i - 1) != '/' {
+        i -= 1
+        if path.byte(i) == '.' && path.byte(i - 1) != '/' { dot = i; break }
+    }
+    "${path[0..dot]}$suffix${path[dot..path.len()]}"
+}
+
+const FIELDS: [str; 5] = ["firecracker_version", "kernel_version", "microcode_version", "bios_version", "bios_revision"]
+
+/// A file of the host's, without the newline at its end; empty if there is none.
+fn host_file(path: str) -> str needs { std.sys.Fs } { std.text.trim(std.sys.Fs.read_text(path) ?? "") }
+
+/// The values of `FIELDS` here.
+fn host() -> Vec<str> needs { std.sys.Fs } {
+    let microcode = ""
+    for line in host_file("/proc/cpuinfo").split("\n") {
+        if microcode != "" || !line.starts_with("microcode") { continue }
+        let p = std.text.split_once(line, ":") ?? { continue }
+        microcode = std.text.trim(p.after)
+    }
+    [fc.vmm.VERSION, host_file("/proc/sys/kernel/osrelease"), microcode,
+        host_file("/sys/devices/virtual/dmi/id/bios_version"), host_file("/sys/devices/virtual/dmi/id/bios_release")]
+}
+
+/// Reads a fingerprint: the values of `FIELDS`, and the guest's CPU.
+fn fingerprint(path: str) -> (Vec<str>, Vec<Item>) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let text = fc.sys.read_text(path)?
+    try {
+        let j = std.json.Cursor.new(std.bytes.of_str(text))
+        let out: Vec<str> = []
+        for f in FIELDS { out.push(j.field(f)?.as_str()?) }
+        (out, items(fc.template.read(j.field("guest_cpu_config")?)?))
+    } catch {
+        std.json.Bad { .. } => fail error("$path is not a fingerprint"),
+        fc.sys.Error { what } => fail error(what),
+    }
+}
+
+fn compare(o: Vec<(str, Vec<str>)>) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let (old, old_cpu) = fingerprint(needed(o, "prev")?)?
+    let (new, new_cpu) = fingerprint(needed(o, "curr")?)?
+    let wanted: Vec<str> = []
+    for f in FIELDS { wanted.push(f.clone()) }
+    wanted.push("guest_cpu_config")
+    for (n, v) in o {
+        if n != "filters" { continue }
+        for f in v { if !wanted.contains(f) { fail error("unknown field $f") } }
+        wanted = v.clone()
+    }
+    let out: Vec<str> = []
+    for name in wanted {
+        if name == "guest_cpu_config" {
+            if old_cpu == new_cpu { continue }
+            let both = strip([old_cpu.clone(), new_cpu.clone()])
+            out.push("{\n  \"name\": \"$name\",\n  \"prev\": ${json(both[0], "  ")},\n  \"curr\": ${json(both[1], "  ")}\n}")
+            continue
+        }
+        for i in 0..5 {
+            if FIELDS[i] == name && old[i] != new[i] { out.push("{\n  \"name\": \"$name\",\n  \"prev\": ${fc.config.quote(old[i])},\n  \"curr\": ${fc.config.quote(new[i])}\n}") }
+        }
+    }
+    if out.len() > 0 { fail error("Difference detected between source and target: \n${std.text.join(out, "\n")}") }
+}
+
+fn template_helper(args: Vec<str>) -> str needs { fc.sys.Sys, fc.kvm.Kvm, std.sys.Fs, std.Unsafe } fails { fc.sys.Error } {
+    if args.len() < 2 { fail error("a command is missing: see cpu-template-helper --help") }
+    match "${args[0]} ${args[1]}" {
+        "template dump" => {
+            let o = options(args, 2, ["config", "template", "output"], "")?
+            write(value(o, "output") ?? "cpu_config.json", json(dump(machine(o)?)?, ""))?
+        },
+        "template strip" => {
+            let o = options(args, 2, ["paths", "suffix"], "paths")?
+            let _ = needed(o, "paths")?
+            for (n, paths) in o {
+                if n != "paths" { continue }
+                if paths.len() < 2 { fail error("--paths needs two files or more") }
+                let all: Vec<Vec<Item>> = []
+                for p in paths { all.push(items(fc.template.parse(fc.sys.read_text(p)?)?)) }
+                let left = strip(all)
+                for i in 0..paths.len() { write(suffixed(paths[i], value(o, "suffix") ?? "_stripped"), json(left[i], ""))? }
+            }
+        },
+        "template verify" => {
+            let c = machine(options(args, 2, ["config", "template"], "")?)?
+            if c.cpu_config == "" && c.cpu_template == "" { fail error("CPU template is not specified") }
+            verify(items(if c.cpu_config != "" { fc.template.parse(c.cpu_config)? } else { fc.template.built_in(c.cpu_template)? }), dump(c)?)?
+        },
+        "fingerprint dump" => {
+            let o = options(args, 2, ["config", "template", "output"], "")?
+            let values = host()
+            let out = "{\n"
+            for i in 0..5 { out.push("  \"${FIELDS[i]}\": ${fc.config.quote(values[i])},\n") }
+            write(value(o, "output") ?? "fingerprint.json", "$out  \"guest_cpu_config\": ${json(dump(machine(o)?)?, "  ")}\n}")?
+        },
+        "fingerprint compare" => compare(options(args, 2, ["prev", "curr", "filters"], "filters")?)?,
+        _ => fail error("unknown command ${args[0]} ${args[1]}: see cpu-template-helper --help"),
+    }
+    ""
+}
+
+/// Whether `name` is one of the programs here.
+pub fn is_tool(name: str) -> bool { name == "snapshot-editor" || name == "rebase-snap" || name == "cpu-template-helper" }
+
+pub fn main(name: str, args: Vec<str>) -> u8 needs { fc.sys.Sys, fc.kvm.Kvm, std.sys.Fs, std.sys.Stdio, std.Unsafe } {
+    let first = if args.len() > 0 { args[0].clone() } else { "" }
+    if first == "--version" || first == "-V" { std.sys.Stdio.write_out("$name v${fc.vmm.VERSION}\n") ?? (); return 0 }
+    if first == "--help" || first == "-h" {
+        std.sys.Stdio.write_out(match name { "rebase-snap" => REBASE_USAGE, "snapshot-editor" => EDITOR_USAGE, _ => TEMPLATE_USAGE }) ?? ()
+        return 0
+    }
+    try {
+        let text = match name { "rebase-snap" => rebase_snap(args)?, "snapshot-editor" => snapshot_editor(args)?, _ => template_helper(args)? }
+        std.sys.Stdio.write_out(text) ?? ()
+        0
+    } catch { fc.sys.Error { what } => { std.sys.Stdio.eprintln("$name: $what"); 1 } }
+}

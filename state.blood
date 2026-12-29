@@ -2,7 +2,9 @@
 /// blobs between a magic number and a CRC-64. It is this program's own format, not Firecracker's.
 namespace fc.state
 
-const MAGIC: u64 = 0x33504e53424c4246 // "FBLBSNP3"
+/// "FBLBSNP" and a digit: the format's version.
+const MAGIC: u64 = 0x33504e53424c4246
+pub const VERSION: str = "3.0.0"
 
 pub struct Reader { data: Vec<u8>, at: u64 }
 
@@ -32,6 +34,12 @@ pub fn put_blob(mut out: Vec<u8>, b: [u8]) {
     out.push_bytes(b)
 }
 
+/// The version of the format `data` is in, which need not be this program's.
+pub fn version(data: [u8]) -> str fails { fc.sys.Error } {
+    if data.len() < 8 || std.bytes.load_u64_le(data, 0) << 8 != MAGIC << 8 { fail bad("this is not a snapshot of this program") }
+    "${data[7] - '0'}.0.0"
+}
+
 /// Checks a finished stream and starts reading it.
 pub fn open(move data: Vec<u8>) -> Reader fails { fc.sys.Error } {
     if data.len() < 16 { fail bad("the file is too short") }
@@ -57,5 +65,8 @@ pub fn Reader.blob(mut r: Reader) -> Vec<u8> fails { fc.sys.Error } {
     let at = r.take(n)?
     r.data[at..at + n].to_vec()
 }
+
+/// How many bytes are left.
+pub fn Reader.left(r: Reader) -> u64 { r.data.len() - r.at }
 
 pub fn put_flag(mut out: Vec<u8>, v: bool) { out.push_u32_le(if v { 1 } else { 0 }) }

@@ -18,8 +18,8 @@ const GET_CLOCK: u64 = 0x8030ae7c
 const SET_CLOCK: u64 = 0x4030ae7b
 const GET_IRQCHIP: u64 = 0xc208ae62
 const SET_IRQCHIP: u64 = 0x8208ae63
-const GET_CPUID2: u64 = 0xc008ae91
-const GET_MSR_INDEX_LIST: u64 = 0xc004ae02
+pub const GET_CPUID2: u64 = 0xc008ae91
+pub const GET_MSR_INDEX_LIST: u64 = 0xc004ae02
 const GET_TSC_KHZ: u64 = 0xaea3
 const SET_TSC_KHZ: u64 = 0xaea2
 const GET_XSAVE: u64 = 0x9000aea4
@@ -268,16 +268,92 @@ pub struct Load {
     taps: Vec<(str, str)>, drives: Vec<(str, str)>, pmems: Vec<(str, str)>, vsock: Option<str> = .None,
 }
 
-/// Starts a microVM from a snapshot, paused, and puts its configuration in `c`.
-pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
-    let fd = fc.sys.open(l.path, fc.sys.O_RDONLY)?
+fn read_state(path: str) -> Vec<u8> needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
     defer { let _ = fc.sys.Sys.close(fd) ?? -1 }
     let size = fc.sys.file_size(fd)?
     if size == 0 || size > 67108864 { fail fc.sys.Error { what: "invalid snapshot: its size is $size bytes" } }
     let file = fc.sys.alloc(size)?
     defer { let _ = fc.sys.Sys.munmap(file.addr, file.len) ?? -1 }
-    if !fc.sys.read_exact(fd, file, 0) { fail fc.sys.Error { what: "cannot read ${l.path}" } }
-    let r = fc.state.open(file.to_vec())?
+    if !fc.sys.read_exact(fd, file, 0) { fail fc.sys.Error { what: "cannot read $path" } }
+    file.to_vec()
+}
+
+/// The version of the format the state file at `path` is in.
+pub fn version(path: str) -> str needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } { fc.state.version(read_state(path)?)? }
+
+const REGISTERS: [str; 18] = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip", "rflags"]
+const SEGMENTS: [str; 8] = ["cs", "ds", "es", "fs", "gs", "ss", "tr", "ldt"]
+const LEAF: [str; 7] = ["leaf", "subleaf", "flags", "eax", "ebx", "ecx", "edx"]
+const CONTROLS: [str; 7] = ["cr0", "cr2", "cr3", "cr4", "cr8", "efer", "apic_base"]
+
+fn hex(v: u64) -> str { "0x${std.text.fmt_hex_u64(v, 1)}" }
+
+/// Puts the next vCPU of a state file into words, in the order `save_vcpu` writes it.
+fn describe_vcpu(mut r: fc.state.Reader, mut out: str) fails { fc.sys.Error } {
+    let cpuid = r.blob()?
+    out.push("  tsc_khz: ${r.u32()?}\n")
+    let mp = r.blob()?
+    let regs = r.blob()?
+    let sregs = r.blob()?
+    let xcrs = r.blob()?
+    let debug = r.blob()?
+    let lapic = r.blob()?
+    let xsave = r.blob()?
+    if mp.len() != 4 || regs.len() != 144 || sregs.len() != 312 || cpuid.len() % 40 != 8 { fail fc.sys.Error { what: "invalid snapshot: odd KVM state" } }
+    out.push("  mp_state: ${std.bytes.load_u32_le(mp, 0)}\n")
+    for i in 0..18 { out.push("  ${REGISTERS[i]}: ${hex(std.bytes.load_u64_le(regs, i * 8))}\n") }
+    for i in 0..8 {
+        let at = i * 24
+        out.push("  ${SEGMENTS[i]}: selector ${hex(std.bytes.load_u16_le(sregs, at + 12).to_u64())}, base ${hex(std.bytes.load_u64_le(sregs, at))}, limit ${hex(std.bytes.load_u32_le(sregs, at + 8).to_u64())}\n")
+    }
+    out.push("  gdt: base ${hex(std.bytes.load_u64_le(sregs, 192))}, limit ${hex(std.bytes.load_u16_le(sregs, 200).to_u64())}\n")
+    out.push("  idt: base ${hex(std.bytes.load_u64_le(sregs, 208))}, limit ${hex(std.bytes.load_u16_le(sregs, 216).to_u64())}\n")
+    for i in 0..7 { out.push("  ${CONTROLS[i]}: ${hex(std.bytes.load_u64_le(sregs, 224 + i * 8))}\n") }
+    out.push("  tsc: ${r.u64()?}\n  msrs:\n")
+    for _ in 0..r.u32()? { let m = r.u32()?; out.push("    ${hex(m.to_u64())}: ${hex(r.u64()?)}\n") }
+    out.push("  cpuid:\n")
+    for i in 0..(cpuid.len() - 8) / 40 {
+        let at = 8 + i * 40
+        for n in 0..7 { out.push("${if n == 0 { "   " } else { "," }} ${LEAF[n]} ${hex(std.bytes.load_u32_le(cpuid, at + n * 4).to_u64())}") }
+        out.push("\n")
+    }
+    if r.flag()? { out.push("  shadow_stack_pointer: ${hex(r.u64()?)}\n") }
+    if r.flag()? { out.push("  nested: ${std.text.to_hex(r.blob()?)}\n") }
+    out.push("  events: ${std.text.to_hex(r.blob()?)}\n  xcrs: ${std.text.to_hex(xcrs)}\n  debug_registers: ${std.text.to_hex(debug)}\n")
+    out.push("  lapic: ${std.text.to_hex(lapic)}\n  xsave: ${std.text.to_hex(xsave)}\n")
+}
+
+/// The state file at `path` in words: its vCPUs, or all of it. The devices' state is only measured.
+pub fn describe(path: str, whole: bool) -> str needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let r = fc.state.open(read_state(path)?)?
+    let text = r.blob()?
+    let config = std.bytes.to_str(text) ?? ""
+    let plugged = r.blob()?
+    let pci = r.flag()?
+    let c = fc.config.parse(config, "anonymous-instance", pci)?
+    let out = ""
+    if whole { out.push("config: $config\nplugged_memory: ${std.text.to_hex(plugged)}\npci: $pci\n") }
+    for p in c.pmems {
+        let gpa = r.u64()?
+        let slot = r.u32()?
+        let size = r.u64()?
+        if whole { out.push("pmem ${p.id}: address ${hex(gpa)}, KVM slot $slot, $size bytes\n") }
+    }
+    for i in 0..c.vcpus { out.push("vcpu $i:\n"); describe_vcpu(mut r, mut out)? }
+    if !whole { return out }
+    out.push("pit: ${std.text.to_hex(r.blob()?)}\n")
+    let clock = r.blob()?
+    if clock.len() != 48 { fail fc.sys.Error { what: "invalid snapshot: bad clock" } }
+    out.push("clock: ${std.bytes.load_u64_le(clock, 0)}\n")
+    for name in ["pic_master", "pic_slave", "ioapic"] { out.push("$name: ${std.text.to_hex(r.blob()?)}\n") }
+    out.push("devices: ${r.left()} bytes\n")
+    out
+}
+
+/// Starts a microVM from a snapshot, paused, and puts its configuration in `c`.
+pub fn load(l: Load, mut c: fc.config.Config) -> fc.vmm.Vm needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe } fails { fc.sys.Error } {
+    let r = fc.state.open(read_state(l.path)?)?
     let text = r.blob()?
     let plugged = r.blob()?
     let next = fc.config.parse(std.bytes.to_str(text) ?? "", c.id, r.flag()?)?

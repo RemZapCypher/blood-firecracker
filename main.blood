@@ -24,7 +24,11 @@ const USAGE: str = """
     --enable-pci                       put devices on a PCI bus instead of virtio-mmio
     --boot-timer                       log how long the guest took to write 123 to 0xc0000000
 
-    Called by the name "jailer", this program is the jailer instead: see jailer --help.
+    --snapshot-version                 print the version of the snapshot format, and exit
+    --describe-snapshot FILE           print the version a snapshot's state file is in, and exit
+
+    Called by the name jailer, snapshot-editor, rebase-snap or cpu-template-helper, this program is
+    that one instead: see its --help.
 
     """
 
@@ -86,9 +90,11 @@ fn read_file(path: str) -> str needs { std.sys.Fs } fails { fc.sys.Error } {
     }
 }
 
-fn is_jailer() -> bool needs { std.sys.Env } {
+/// The name this program was called by, without its directory.
+fn own_name() -> str needs { std.sys.Env } {
     let name = if std.sys.Env.arg0_bytes() is .Some(a) { std.bytes.to_str(a) ?? "" } else { "" }
-    name == "jailer" || name.ends_with("/jailer")
+    let at = std.text.rfind(name, "/") ?? { return name }
+    name[at + 1..name.len()].clone()
 }
 
 /// Sets up the log, the metrics and the boot timer from the command line.
@@ -112,8 +118,19 @@ fn prepare(o: Options, mut c: fc.config.Config) needs { fc.sys.Sys, std.Unsafe }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    if is_jailer() { return provide { std.Unsafe } { provide { fc.sys.Sys, fc.jailer.Host } { fc.jailer.main(args) } } }
-    for a in args {
+    let name = own_name()
+    if name == "jailer" { return provide { std.Unsafe } { provide { fc.sys.Sys, fc.jailer.Host } { fc.jailer.main(args) } } }
+    if fc.tools.is_tool(name) { return provide { std.Unsafe } { provide { fc.sys.Sys, fc.kvm.Kvm } { fc.tools.main(name, args) } } }
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if a == "--snapshot-version" { std.sys.Stdio.write_out("v${fc.state.VERSION}\n") ?? (); return 0 }
+        if a == "--describe-snapshot" && i + 1 < args.len() {
+            try {
+                let v = provide { std.Unsafe } { provide { fc.sys.Sys } { fc.snapshot.version(args[i + 1])? } }
+                std.sys.Stdio.write_out("v$v\n") ?? ()
+                return 0
+            } catch { fc.sys.Error { what } => { std.sys.Stdio.eprintln("firecracker: $what"); return 1 } }
+        }
         if a == "--version" { std.sys.Stdio.write_out("Firecracker v${fc.vmm.VERSION}\n") ?? (); return 0 }
         if a == "--help" || a == "-h" { std.sys.Stdio.write_out(USAGE) ?? (); return 0 }
     }
