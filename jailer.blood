@@ -1,0 +1,397 @@
+/// The jailer: gives a VMM its own root directory, device nodes, identity, limits, cgroups and
+/// namespaces, then becomes it. From `src/jailer`.
+namespace fc.jailer
+
+/// The calls only the jailer makes.
+pub shareable extern service Host {
+    fn mount(source: u64, target: u64, kind: u64, flags: u64, data: u64) -> i32 fails { std.os.Errno } = "mount"
+    fn umount2(target: u64, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+    fn setns(fd: i32, kind: i32) -> i32 fails { std.os.Errno } = "setns"
+    fn mknod(path: u64, mode: u32, dev: u64) -> i32 fails { std.os.Errno } = "mknod"
+    fn chown(path: u64, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "chown"
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn chmod(path: u64, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn mkdir(path: u64, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn rmdir(path: u64) -> i32 fails { std.os.Errno } = "rmdir"
+    fn chdir(path: u64) -> i32 fails { std.os.Errno } = "chdir"
+    fn split() -> i32 fails { std.os.Errno } = "fork"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn getsid(pid: i32) -> i32 fails { std.os.Errno } = "getsid"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn execve(path: u64, argv: u64, envp: u64) -> i32 fails { std.os.Errno } = "execve"
+    fn setgroups(n: u64, list: u64) -> i32 fails { std.os.Errno } = "setgroups"
+    fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid"
+    fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "setuid"
+    fn setrlimit(kind: i32, limit: u64) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn realpath(path: u64, out: u64) -> u64 = "realpath"
+}
+
+const USAGE: str = """
+    usage: jailer --id ID --exec-file PATH --uid UID --gid GID [--chroot-base-dir DIR] [--netns PATH]
+                  [--daemonize] [--new-pid-ns] [--cgroup FILE=VALUE]... [--cgroup-version 1|2]
+                  [--parent-cgroup NAME] [--resource-limit fsize=N|no-file=N]... [--version] [-- ARG...]
+
+    Arguments after -- go to the jailed program.
+
+    """
+
+const NEW_MOUNTS: i32 = 0x20000
+const NEW_NET: i32 = 0x40000000
+const NEW_PIDS: u64 = 0x20000000
+const BIND: u64 = 0x5000 // MS_BIND | MS_REC
+const SLAVE: u64 = 0x84000 // MS_SLAVE | MS_REC
+const SYS_CLONE: i64 = 56
+const SYS_PIVOT_ROOT: i64 = 155
+const SYS_OPEN_TREE: i64 = 428
+const SYS_MOVE_MOUNT: i64 = 429
+const SYS_CLOSE_RANGE: i64 = 436
+const O_WRONLY: i32 = 1
+const O_EXCL: i32 = 128
+const O_NOFOLLOW: i32 = 0x20000
+
+struct Cgroup { version: u64, parent: Option<str>, values: Vec<(str, str)> }
+
+struct Options {
+    id: str = "", exec: str = "", uid: Option<u32> = .None, gid: Option<u32> = .None, base: str = "/srv/jailer",
+    netns: Option<str> = .None, daemonize: bool = false, new_pids: bool = false,
+    cgroup: Cgroup = Cgroup { version: 1, parent: .None, values: [] },
+    file_size: Option<u64> = .None, files: u64 = 2048, rest: Vec<str> = [],
+}
+
+/// A device the jail gets, and a detached copy of the host's node for when none can be made.
+struct Device { path: str, major: u64, minor: u64, copy: i32, optional: bool }
+
+fn failed(what: str, code: i32) -> fc.sys.Error { fc.sys.Error { what: "$what: ${std.os.Errno { code }.message()}" } }
+
+/// Runs one call and names it if it fails.
+fn step(what: str, r: std.Result<i32, std.os.Errno>) -> i32 fails { fc.sys.Error } {
+    match r { .Ok(v) => v, .Err(std.os.Errno { code }) => fail failed(what, code) }
+}
+
+fn long_step(what: str, r: std.Result<i64, std.os.Errno>) -> i64 fails { fc.sys.Error } {
+    match r { .Ok(v) => v, .Err(std.os.Errno { code }) => fail failed(what, code) }
+}
+
+/// `s` as a C string, in memory that is never given back: there are few, and exec ends it all.
+fn c_str(s: str) -> u64 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    for b in std.bytes.of_str(s) { if b == 0 { fail fc.sys.Error { what: "an argument contains a NUL byte" } } }
+    let m = fc.sys.alloc(s.len() + 1)?
+    m.put_bytes(0, std.bytes.of_str(s))
+    m.addr
+}
+
+fn number(s: str, what: str) -> u64 fails { fc.sys.Error } {
+    std.text.parse_u64(s) ?? { fail fc.sys.Error { what: "invalid $what: $s" } }
+}
+
+/// Whether `path` stays below the directory it is joined to.
+fn is_plain(path: str) -> bool {
+    if path == "" || path.starts_with("/") { return false }
+    for part in std.text.split(path, "/") { if part == "." || part == ".." { return false } }
+    true
+}
+
+fn read_options(args: Vec<str>) -> Options fails { fc.sys.Error } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--" { while i < args.len() { o.rest.push(args[i].clone()); i += 1 }; break }
+        if name == "--daemonize" { o.daemonize = true; continue }
+        if name == "--new-pid-ns" { o.new_pids = true; continue }
+        if i == args.len() { fail fc.sys.Error { what: "argument $name is unknown or needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        match name {
+            "--id" => { o.id = v },
+            "--exec-file" => { o.exec = v },
+            "--uid" => { let n = number(v, "uid")?; if n >= std.u32.MAX.to_u64() { fail fc.sys.Error { what: "invalid uid: $n" } }; o.uid = .Some(n.to_u32()) },
+            "--gid" => { let n = number(v, "gid")?; if n >= std.u32.MAX.to_u64() { fail fc.sys.Error { what: "invalid gid: $n" } }; o.gid = .Some(n.to_u32()) },
+            "--chroot-base-dir" => { o.base = v },
+            "--netns" => { o.netns = .Some(v) },
+            "--parent-cgroup" => { if !is_plain(v) { fail fc.sys.Error { what: "invalid parent cgroup: $v" } }; o.cgroup.parent = .Some(v) },
+            "--cgroup-version" => { o.cgroup.version = number(v, "cgroup version")? },
+            "--cgroup" => {
+                let p = std.text.split(v, "=")
+                if p.len() != 2 { fail fc.sys.Error { what: "a cgroup must be FILE=VALUE, not $v" } }
+                if p[1] == "" || !is_plain(p[0]) || !p[0].contains(".") { fail fc.sys.Error { what: "invalid cgroup: $v" } }
+                o.cgroup.values.push((p[0].clone(), p[1].clone()))
+            },
+            "--resource-limit" => {
+                let p = std.text.splitn(v, "=", 2)
+                if p.len() != 2 { fail fc.sys.Error { what: "a resource limit must be NAME=VALUE, not $v" } }
+                match p[0].clone() {
+                    "fsize" => { o.file_size = .Some(number(p[1], "limit")?) },
+                    "no-file" => { o.files = number(p[1], "limit")? },
+                    n => fail fc.sys.Error { what: "unknown resource limit $n" },
+                }
+            },
+            _ => fail fc.sys.Error { what: "unknown argument $name" },
+        }
+    }
+    if o.cgroup.version != 1 && o.cgroup.version != 2 { fail fc.sys.Error { what: "the cgroup version must be 1 or 2" } }
+    if o.exec == "" { fail fc.sys.Error { what: "--exec-file is required" } }
+    fc.config.check_id(o.id)?
+    o
+}
+
+fn write_text(path: str, text: str, flags: i32) needs { fc.sys.Sys } fails { fc.sys.Error } {
+    let fd = fc.sys.open(path, O_WRONLY | flags)?
+    let n = fc.sys.Sys.write(fd, std.bytes.of_str(text)) ?? -1
+    let _ = fc.sys.Sys.close(fd) ?? -1
+    if n != text.len().to_i64() { fail fc.sys.Error { what: "cannot write $text to $path" } }
+}
+
+fn make_dirs(path: str) needs { std.sys.Fs } fails { fc.sys.Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => fail fc.sys.Error { what: "cannot create directory $path" } }
+}
+
+fn read_line(path: str) -> str needs { std.sys.Fs } fails { fc.sys.Error } {
+    try { std.text.trim(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail fc.sys.Error { what: "cannot read $path" },
+    }
+}
+
+fn real_path(path: str) -> str needs { Host, fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let out = fc.sys.alloc(4097)?
+    if Host.realpath(c_str(path)?, out.addr) == 0 { fail fc.sys.Error { what: "cannot find $path" } }
+    let n: u64 = 0
+    while out.get8(n) != 0 { n += 1 }
+    std.bytes.to_str(out.sub(0, n).to_vec()) ?? { fail fc.sys.Error { what: "$path is not UTF-8" } }
+}
+
+fn base_name(path: str) -> str { let p = std.text.split(path, "/"); p[p.len() - 1].clone() }
+
+/// Puts a copy of the program in the jail, never through a link someone left there.
+fn copy_program(from: str, to: str, uid: u32, gid: u32) needs { Host, fc.sys.Sys, std.sys.Fs, std.Unsafe } fails { fc.sys.Error } {
+    let src = fc.sys.open(from, fc.sys.O_RDONLY)?
+    let size = fc.sys.file_size(src)?
+    let dst = fc.sys.open(to, O_WRONLY | fc.sys.O_CREAT | O_NOFOLLOW)?
+    let links = try { std.sys.Fs.stat(to)?.nlink } catch { std.sys.IoError { .. } => fail fc.sys.Error { what: "cannot inspect $to" } }
+    if links > 1 { fail fc.sys.Error { what: "$to must not be a hard link" } }
+    let _ = step("cannot change the owner of $to", try Host.fchown(dst, uid, gid))?
+    if (fc.sys.Sys.ftruncate(dst, 0) ?? -1) != 0 { fail fc.sys.Error { what: "cannot empty $to" } }
+    let buf = fc.sys.alloc(1048576)?
+    let at: u64 = 0
+    while at < size {
+        let part = buf.sub(0, std.num.min(size - at, buf.len))
+        if !fc.sys.read_exact(src, part, at) || !fc.sys.write_exact(dst, part, at) { fail fc.sys.Error { what: "cannot copy $from to $to" } }
+        at += part.len
+    }
+    let _ = fc.sys.Sys.close(src) ?? -1
+    let _ = fc.sys.Sys.close(dst) ?? -1
+    let _ = step("cannot make $to executable", try Host.chmod(c_str(to)?, 0o755))?
+}
+
+/// The directory where a hierarchy is mounted: the unified one, or the version 1 one that has
+/// `controller`.
+fn hierarchy(version: u64, controller: str, mounts: str) -> Option<str> {
+    for line in std.text.lines(mounts) {
+        let f = std.text.split(line, " ")
+        if f.len() != 6 { continue }
+        if version == 2 && f[2] == "cgroup2" { return .Some(f[1].clone()) }
+        if version == 1 && f[2] == "cgroup" { for o in std.text.split(f[3], ",") { if o == controller { return .Some(f[1].clone()) } } }
+    }
+    .None
+}
+
+/// Enables `controller` for the children of every directory from the root of the hierarchy to `dir`.
+fn enable(top: str, below: str, controller: str) needs { fc.sys.Sys } fails { fc.sys.Error } {
+    let at = top.clone()
+    write_text("$at/cgroup.subtree_control", "+$controller", 0)?
+    for part in std.text.split(below, "/") {
+        if part == "" { continue }
+        at = "$at/$part"
+        write_text("$at/cgroup.subtree_control", "+$controller", 0)?
+    }
+}
+
+/// Fills an empty version 1 file from the directory above, as `cpuset` needs.
+fn inherit(dir: str, file: str, depth: u64) needs { fc.sys.Sys, std.sys.Fs } fails { fc.sys.Error } {
+    let parts = std.text.split(dir, "/")
+    let above = std.text.join(parts[0..parts.len() - 1].to_vec(), "/")
+    let line = read_line("$above/$file")?
+    if line == "" && depth > 0 { inherit(above, file, depth - 1)?; line = read_line("$above/$file")? }
+    if line == "" { fail fc.sys.Error { what: "cannot inherit $file from $above" } }
+    write_text("$dir/$file", line, 0)?
+}
+
+fn join_cgroups(c: Cgroup, id: str, program: str) needs { fc.sys.Sys, std.sys.Fs } fails { fc.sys.Error } {
+    let parent = if c.parent is .Some(p) { p.clone() } else { program.clone() }
+    let pid = "${fc.sys.Sys.getpid()}"
+    let mounts = if c.values.len() > 0 || c.version == 2 { read_line("/proc/mounts")? } else { "" }
+    if c.values.len() == 0 {
+        // Without limits of its own, the microVM joins the parent, if there is one.
+        if c.version == 2 {
+            let .Some(top) = hierarchy(2, "", mounts) else { fail fc.sys.Error { what: "no cgroup version 2 hierarchy is mounted" } }
+            if std.sys.Fs.exists("$top/$parent") ?? false { write_text("$top/$parent/cgroup.procs", pid, 0)? }
+        }
+        return
+    }
+    let joined: Vec<str> = []
+    for (file, value) in c.values {
+        let controller = std.text.split(file, ".")[0].clone()
+        let .Some(top) = hierarchy(c.version, controller, mounts) else { fail fc.sys.Error { what: "cgroup controller $controller is unavailable" } }
+        let dir = "$top/$parent/$id"
+        if c.version == 2 {
+            let known = std.text.split(read_line("$top/cgroup.controllers")?, " ")
+            if !known.contains(controller) { fail fc.sys.Error { what: "cgroup controller $controller is unavailable" } }
+        }
+        make_dirs(dir)?
+        if c.version == 2 {
+            enable(top, parent, controller)?
+        } else { inherit(dir, file, std.text.split(parent, "/").len())? }
+        write_text("$dir/$file", value, 0)?
+        if !joined.contains(dir) { joined.push(dir) }
+    }
+    for dir in joined { write_text(if c.version == 2 { "$dir/cgroup.procs" } else { "$dir/tasks" }, pid, 0)? }
+}
+
+fn limit(kind: i32, n: u64) needs { Host, fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let r = fc.sys.alloc(16)?
+    r.put64(0, n)
+    r.put64(8, n)
+    let _ = step("cannot set a resource limit", try Host.setrlimit(kind, r.addr))?
+}
+
+/// The minor number of a misc device, which the kernel hands out at boot.
+fn misc_minor(name: str) -> Option<u64> needs { std.sys.Fs } {
+    for line in std.text.lines(read_line("/proc/misc") ?? "") {
+        let f = std.text.split_whitespace(line)
+        if f.len() == 2 { if f[1] == name { return .Some(std.text.parse_u64(f[0]) ?? { return .None }) } }
+    }
+    .None
+}
+
+fn devices() -> Vec<Device> needs { std.sys.Fs } {
+    let out: Vec<Device> = [
+        Device { path: "/dev/net/tun", major: 10, minor: 200, copy: -1, optional: false },
+        Device { path: "/dev/kvm", major: 10, minor: 232, copy: -1, optional: false },
+        Device { path: "/dev/urandom", major: 1, minor: 9, copy: -1, optional: true },
+    ]
+    if misc_minor("userfaultfd") is .Some(minor) { out.push(Device { path: "/dev/userfaultfd", major: 10, minor, copy: -1, optional: false }) }
+    out
+}
+
+/// Makes `root` the only file system this process sees.
+fn enter(root: str, mut devs: Vec<Device>) needs { Host, fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let _ = step("cannot create a mount namespace", try Host.unshare(NEW_MOUNTS))?
+    let top = c_str("/")?
+    let _ = step("cannot stop mounts from propagating", try Host.mount(0, top, 0, SLAVE, 0))?
+    // OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC, from AT_FDCWD.
+    for i in 0..devs.len() { devs[i].copy = (fc.sys.Sys.syscall(SYS_OPEN_TREE, AT_CWD, c_str(devs[i].path)?, 0x80001, 0, 0) ?? -1).to_i32() }
+    let dir = c_str(root)?
+    let _ = step("cannot bind the jail onto itself", try Host.mount(dir, dir, 0, BIND, 0))?
+    let _ = step("cannot enter the jail", try Host.chdir(dir))?
+    let old = c_str("old_root")?
+    let _ = step("cannot create old_root", try Host.mkdir(old, 0o600))?
+    let _ = long_step("cannot change the root directory", try fc.sys.Sys.syscall(SYS_PIVOT_ROOT, c_str(".")?, old, 0, 0, 0))?
+    let _ = step("cannot enter the new root", try Host.chdir(top))?
+    let _ = step("cannot detach the old root", try Host.umount2(old, 2))?
+    let _ = step("cannot remove old_root", try Host.rmdir(old))?
+}
+
+const AT_CWD: u64 = 0xffffffffffffff9c
+
+/// Makes a device node, or in a user namespace, where the kernel forbids that, mounts the host's.
+fn add_device(d: Device, uid: u32, gid: u32) needs { Host, fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    let path = c_str(d.path)?
+    let made = try Host.mknod(path, 0o20600, (d.major << 8) | (d.minor & 0xff) | ((d.minor & 0xfff00) << 12))
+    if made is .Err(std.os.Errno { code }) {
+        if code != std.os.EPERM || d.copy < 0 { fail failed("cannot create ${d.path}", code) }
+        write_text(d.path, "", fc.sys.O_CREAT | O_EXCL)?
+        let _ = long_step("cannot mount ${d.path}", try fc.sys.Sys.syscall(SYS_MOVE_MOUNT, d.copy.to_u64(), c_str("")?, AT_CWD, path, 4))?
+        return
+    }
+    let _ = step("cannot change the owner of ${d.path}", try Host.chown(path, uid, gid))?
+}
+
+fn own_dir(path: str, uid: u32, gid: u32) needs { Host, fc.sys.Sys, std.sys.Fs, std.Unsafe } fails { fc.sys.Error } {
+    make_dirs(path)?
+    let p = c_str(path)?
+    let _ = step("cannot set the mode of $path", try Host.chmod(p, 0o700))?
+    let _ = step("cannot change the owner of $path", try Host.chown(p, uid, gid))?
+}
+
+/// Leaves the parent behind: only the child of this call returns from it.
+fn leave_parent() needs { Host, fc.sys.Sys } fails { fc.sys.Error } {
+    if step("cannot fork", try Host.split())? != 0 { fc.sys.Sys.exit_now(0) }
+}
+
+fn cpu_us() -> u64 needs { fc.sys.Sys, std.Unsafe } { fc.sys.clock_us(2) }
+
+/// Does the whole job; returns only on failure.
+fn jail(o: Options) needs { Host, fc.sys.Sys, std.sys.Fs, std.Unsafe } fails { fc.sys.Error } {
+    let started = fc.sys.clock_us(1)
+    let cpu_started = cpu_us()
+    let .Some(uid) = o.uid else { fail fc.sys.Error { what: "--uid is required" } }
+    let .Some(gid) = o.gid else { fail fc.sys.Error { what: "--gid is required" } }
+    let program = real_path(o.exec)?
+    let name = base_name(program)
+    let root = "${real_path(o.base)?}/$name/${o.id}/root"
+    make_dirs(root)?
+    copy_program(program, "$root/$name", uid, gid)?
+    if o.netns is .Some(path) {
+        let fd = fc.sys.open(path, fc.sys.O_RDONLY)?
+        let _ = step("cannot join network namespace $path", try Host.setns(fd, NEW_NET))?
+        let _ = fc.sys.Sys.close(fd) ?? -1
+    }
+    if o.file_size is .Some(n) { limit(1, n)? }
+    limit(7, o.files)?
+    join_cgroups(o.cgroup, o.id, name)?
+    let null = if o.daemonize { fc.sys.open("/dev/null", fc.sys.O_RDWR)? } else { -1 }
+    let devs = devices()
+    enter(root, mut devs)?
+    for dir in ["/", "/dev", "/dev/net", "/run"] { own_dir(dir, uid, gid)? }
+    for d in devs {
+        try { add_device(d, uid, gid)? } catch { fc.sys.Error { what } => {
+            if !d.optional { fail fc.sys.Error { what } }
+            let _ = fc.sys.Sys.write(2, std.bytes.of_str("jailer: warning: $what\n")) ?? -1
+        } }
+    }
+    let used = cpu_us() - cpu_started
+    if o.daemonize {
+        leave_parent()?
+        let _ = step("cannot start a session", try Host.setsid())?
+        leave_parent()?
+        for fd in [0i32, 1, 2] { let _ = step("cannot redirect to /dev/null", try Host.dup2(null, fd))? }
+        used += cpu_us()
+    }
+    if o.new_pids {
+        // The child is process 1 of its namespace, so the kernel ends the rest with it.
+        let leads = !o.daemonize && (Host.getsid(0) ?? -1) == fc.sys.Sys.getpid()
+        let pid = long_step("cannot create a PID namespace", try fc.sys.Sys.syscall(SYS_CLONE, NEW_PIDS | 17, 0, 0, 0, 0))?
+        if pid != 0 {
+            write_text("/$name.pid", "$pid", fc.sys.O_CREAT | O_EXCL)?
+            fc.sys.Sys.exit_now(0)
+        }
+        if leads { let _ = step("cannot start a session", try Host.setsid())? }
+    } else { write_text("/$name.pid", "${fc.sys.Sys.getpid()}", fc.sys.O_CREAT | O_EXCL)? }
+
+    let args: Vec<str> = ["/$name", "--id", o.id.clone(), "--start-time-us", "$started", "--start-time-cpu-us", "${cpu_us()}",
+        "--parent-cpu-time-us", "$used"]
+    for a in o.rest { args.push(a.clone()) }
+    let argv = fc.sys.alloc((args.len() + 2) * 8)?
+    for i in 0..args.len() { argv.put64(i * 8, c_str(args[i])?) }
+    // Everything that can fail is done; give up root for good, groups first.
+    let _ = step("cannot drop supplementary groups", try Host.setgroups(0, 0))?
+    let _ = step("cannot switch to group $gid", try Host.setgid(gid))?
+    let _ = step("cannot switch to user $uid", try Host.setuid(uid))?
+    let _ = step("cannot run /$name", try Host.execve(argv.get64(0), argv.addr, argv.addr + args.len() * 8))?
+}
+
+pub fn main(args: Vec<str>) -> u8 needs { fc.sys.Sys, Host, std.sys.Fs, std.sys.Stdio, std.Unsafe } {
+    for a in args {
+        if a == "--" { break }
+        if a == "--version" { std.sys.Stdio.write_out("Jailer v${fc.vmm.VERSION}\n") ?? (); return 0 }
+        if a == "--help" || a == "-h" { std.sys.Stdio.write_out(USAGE) ?? (); return 0 }
+    }
+    try {
+        // CLOSE_RANGE_UNSHARE: nothing the caller had open reaches the jail.
+        let _ = long_step("cannot close inherited files", try fc.sys.Sys.syscall(SYS_CLOSE_RANGE, 3, 0xffffffff, 2, 0, 0))?
+        jail(read_options(args)?)?
+    } catch { fc.sys.Error { what } => std.sys.Stdio.eprintln("jailer: $what") }
+    1
+}

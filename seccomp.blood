@@ -1,0 +1,231 @@
+/// System call filters: compiles Firecracker's JSON filter format to BPF, and installs the result.
+/// From `src/seccompiler` and `vmm/src/seccomp.rs`; the compiler here replaces libseccomp.
+namespace fc.seccomp
+
+/// x86_64 system calls by number, from 0 and then from 424.
+const LOW: str = """
+    read write open close stat fstat lstat poll lseek mmap mprotect munmap brk rt_sigaction rt_sigprocmask
+    rt_sigreturn ioctl pread64 pwrite64 readv writev access pipe select sched_yield mremap msync mincore madvise
+    shmget shmat shmctl dup dup2 pause nanosleep getitimer alarm setitimer getpid sendfile socket connect accept
+    sendto recvfrom sendmsg recvmsg shutdown bind listen getsockname getpeername socketpair setsockopt getsockopt
+    clone fork vfork execve exit wait4 kill uname semget semop semctl shmdt msgget msgsnd msgrcv msgctl fcntl flock
+    fsync fdatasync truncate ftruncate getdents getcwd chdir fchdir rename mkdir rmdir creat link unlink symlink
+    readlink chmod fchmod chown fchown lchown umask gettimeofday getrlimit getrusage sysinfo times ptrace getuid
+    syslog getgid setuid setgid geteuid getegid setpgid getppid getpgrp setsid setreuid setregid getgroups setgroups
+    setresuid getresuid setresgid getresgid getpgid setfsuid setfsgid getsid capget capset rt_sigpending
+    rt_sigtimedwait rt_sigqueueinfo rt_sigsuspend sigaltstack utime mknod uselib personality ustat statfs fstatfs
+    sysfs getpriority setpriority sched_setparam sched_getparam sched_setscheduler sched_getscheduler
+    sched_get_priority_max sched_get_priority_min sched_rr_get_interval mlock munlock mlockall munlockall vhangup
+    modify_ldt pivot_root _sysctl prctl arch_prctl adjtimex setrlimit chroot sync acct settimeofday mount umount2
+    swapon swapoff reboot sethostname setdomainname iopl ioperm create_module init_module delete_module
+    get_kernel_syms query_module quotactl nfsservctl getpmsg putpmsg afs_syscall tuxcall security gettid readahead
+    setxattr lsetxattr fsetxattr getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr removexattr
+    lremovexattr fremovexattr tkill time futex sched_setaffinity sched_getaffinity set_thread_area io_setup
+    io_destroy io_getevents io_submit io_cancel get_thread_area lookup_dcookie epoll_create epoll_ctl_old
+    epoll_wait_old remap_file_pages getdents64 set_tid_address restart_syscall semtimedop fadvise64 timer_create
+    timer_settime timer_gettime timer_getoverrun timer_delete clock_settime clock_gettime clock_getres
+    clock_nanosleep exit_group epoll_wait epoll_ctl tgkill utimes vserver mbind set_mempolicy get_mempolicy mq_open
+    mq_unlink mq_timedsend mq_timedreceive mq_notify mq_getsetattr kexec_load waitid add_key request_key keyctl
+    ioprio_set ioprio_get inotify_init inotify_add_watch inotify_rm_watch migrate_pages openat mkdirat mknodat
+    fchownat futimesat newfstatat unlinkat renameat linkat symlinkat readlinkat fchmodat faccessat pselect6 ppoll
+    unshare set_robust_list get_robust_list splice tee sync_file_range vmsplice move_pages utimensat epoll_pwait
+    signalfd timerfd_create eventfd fallocate timerfd_settime timerfd_gettime accept4 signalfd4 eventfd2
+    epoll_create1 dup3 pipe2 inotify_init1 preadv pwritev rt_tgsigqueueinfo perf_event_open recvmmsg fanotify_init
+    fanotify_mark prlimit64 name_to_handle_at open_by_handle_at clock_adjtime syncfs sendmmsg setns getcpu
+    process_vm_readv process_vm_writev kcmp finit_module sched_setattr sched_getattr renameat2 seccomp getrandom
+    memfd_create kexec_file_load bpf execveat userfaultfd membarrier mlock2 copy_file_range preadv2 pwritev2
+    pkey_mprotect pkey_alloc pkey_free statx io_pgetevents rseq
+    """
+const HIGH: str = """
+    pidfd_send_signal io_uring_setup io_uring_enter io_uring_register open_tree move_mount fsopen fsconfig fsmount
+    fspick pidfd_open clone3 close_range openat2 pidfd_getfd faccessat2 process_madvise epoll_pwait2 mount_setattr
+    quotactl_fd landlock_create_ruleset landlock_add_rule landlock_restrict_self memfd_secret process_mrelease
+    futex_waitv set_mempolicy_home_node cachestat fchmodat2 map_shadow_stack futex_wake futex_wait futex_requeue
+    statmount listmount lsm_get_self_attr lsm_set_self_attr lsm_list_modules mseal setxattrat getxattrat listxattrat
+    removexattrat open_tree_attr file_getattr file_setattr listns rseq_slice_yield fchroot
+    """
+
+const ARCH_X86_64: u32 = 0xc000003e
+const RET_KILL_PROCESS: u32 = 0x80000000
+const MAX_PROGRAM: u64 = 4096
+
+// BPF instructions, and the jump targets a condition uses before its rule's length is known.
+const LOAD: u32 = 0x20
+const AND: u32 = 0x54
+const JUMP: u32 = 0x05
+const IF_EQ: u32 = 0x15
+const IF_GT: u32 = 0x25
+const IF_GE: u32 = 0x35
+const RETURN: u32 = 0x06
+const NEXT: u32 = 0
+const PASS: u32 = 254
+const FAIL: u32 = 255
+
+@derive(Copy)
+struct Insn { code: u32, jt: u32, jf: u32, k: u32 }
+
+struct Rule { number: u32, action: u32, code: Vec<Insn> }
+
+/// One program per thread category, as `struct sock_filter` words.
+pub struct Filters { vmm: Vec<u64>, vcpu: Vec<u64> }
+
+fn bad(why: str) -> fc.sys.Error { fc.sys.Error { what: "invalid seccomp filter: $why" } }
+
+pub fn number_of(name: str) -> Option<u32> {
+    for (list, first) in [(LOW, 0u32), (HIGH, 424u32)] {
+        let n = first
+        for w in std.text.split_whitespace(list) { if w == name { return .Some(n) }; n += 1 }
+    }
+    .None
+}
+
+fn action(j: std.json.Cursor) -> u32 fails { std.json.Bad, fc.sys.Error } {
+    if j.kind()? == .Object {
+        if j.get_field("errno")? is .Some(n) { return 0x50000 | (n.as_u64()? & 0xffff).to_u32() }
+        if j.get_field("trace")? is .Some(n) { return 0x7ff00000 | (n.as_u64()? & 0xffff).to_u32() }
+        fail bad("unknown action")
+    }
+    match j.as_str()? {
+        "allow" => 0x7fff0000,
+        "log" => 0x7ffc0000,
+        "trap" => 0x30000,
+        "kill_thread" => 0,
+        "kill_process" => RET_KILL_PROCESS,
+        s => fail bad("unknown action $s"),
+    }
+}
+
+/// Appends the code for one argument condition; its jumps say PASS or FAIL.
+fn condition(mut out: Vec<Insn>, j: std.json.Cursor) fails { std.json.Bad, fc.sys.Error } {
+    let index = j.field("index")?.as_u64()?
+    if index > 5 { fail bad("argument index $index") }
+    let v = j.field("val")?.as_u64()?
+    let wide = match j.field("type")?.as_str()? { "qword" => true, "dword" => false, s => fail bad("unknown type $s") }
+    let low = Insn { code: LOAD, jt: 0, jf: 0, k: (16 + index * 8).to_u32() }
+    let high = Insn { code: LOAD, jt: 0, jf: 0, k: (20 + index * 8).to_u32() }
+    let vl = v.to_u32()
+    let vh = (v >> 32).to_u32()
+    let op = j.field("op")?
+    if op.kind()? == .Object {
+        let mask = op.field("masked_eq")?.as_u64()?
+        if !wide && (mask >> 32 != 0 || vh != 0) { fail bad("a dword value or mask is wider than 32 bits") }
+        if wide {
+            out.push(high)
+            out.push(Insn { code: AND, jt: 0, jf: 0, k: (mask >> 32).to_u32() })
+            out.push(Insn { code: IF_EQ, jt: NEXT, jf: FAIL, k: vh })
+        }
+        out.push(low)
+        out.push(Insn { code: AND, jt: 0, jf: 0, k: mask.to_u32() })
+        out.push(Insn { code: IF_EQ, jt: PASS, jf: FAIL, k: vl })
+        return
+    }
+    let name = op.as_str()?
+    if !wide {
+        if name != "eq" { fail bad("dword supports only eq and masked_eq, not $name") }
+        if vh != 0 { fail bad("a dword value is wider than 32 bits") }
+        out.push(low)
+        out.push(Insn { code: IF_EQ, jt: PASS, jf: FAIL, k: vl })
+        return
+    }
+    out.push(high)
+    if name == "eq" || name == "ne" {
+        out.push(Insn { code: IF_EQ, jt: NEXT, jf: if name == "eq" { FAIL } else { PASS }, k: vh })
+        out.push(low)
+        out.push(if name == "eq" { Insn { code: IF_EQ, jt: PASS, jf: FAIL, k: vl } } else { Insn { code: IF_EQ, jt: FAIL, jf: PASS, k: vl } })
+        return
+    }
+    // le and lt are gt and ge turned around.
+    let (above, below) = match name {
+        "gt" | "ge" => (PASS, FAIL),
+        "le" | "lt" => (FAIL, PASS),
+        _ => fail bad("unknown operator $name"),
+    }
+    out.push(Insn { code: IF_GT, jt: above, jf: NEXT, k: vh })
+    out.push(Insn { code: IF_EQ, jt: NEXT, jf: below, k: vh })
+    out.push(low)
+    out.push(Insn { code: if name == "gt" || name == "le" { IF_GT } else { IF_GE }, jt: above, jf: below, k: vl })
+}
+
+fn rule(j: std.json.Cursor, default: u32) -> Rule fails { std.json.Bad, fc.sys.Error } {
+    let name = j.field("syscall")?.as_str()?
+    let .Some(number) = number_of(name) else { fail bad("unknown system call $name") }
+    let own = if j.opt_field("action")? is .Some(a) { action(a)? } else { default }
+    let code: Vec<Insn> = []
+    if j.opt_field("args")? is .Some(args) {
+        let it = args
+        while it.next_elem()? is .Some(c) {
+            let start = code.len()
+            condition(mut code, c)?
+            for i in start..code.len() { if code[i].jt == PASS { code[i].jt = (code.len() - i - 1).to_u32() }; if code[i].jf == PASS { code[i].jf = (code.len() - i - 1).to_u32() } }
+        }
+    }
+    // A condition that fails skips the rest of the rule and its return. Six conditions stay far
+    // below the 254 instructions a conditional jump could confuse with a mark.
+    if code.len() > 100 { fail bad("too many conditions for $name") }
+    for i in 0..code.len() {
+        let over = (code.len() - i).to_u32()
+        if code[i].code != LOAD && code[i].code != AND {
+            if code[i].jt == FAIL { code[i].jt = over }
+            if code[i].jf == FAIL { code[i].jf = over }
+        }
+    }
+    code.push(Insn { code: RETURN, jt: 0, jf: 0, k: own })
+    Rule { number, action: own, code }
+}
+
+/// Compiles one thread category. The first rule that matches a call decides; the default action
+/// takes the rest.
+fn compile(j: std.json.Cursor) -> Vec<u64> fails { std.json.Bad, fc.sys.Error } {
+    let default = action(j.field("default_action")?)?
+    let matched = action(j.field("filter_action")?)?
+    let rules: Vec<Rule> = []
+    let list = j.field("filter")?
+    while list.next_elem()? is .Some(r) { rules.push(rule(r, matched)?) }
+    if rules.len() == 0 && default == 0x7fff0000 { return [] }
+    let out: Vec<Insn> = [
+        Insn { code: LOAD, jt: 0, jf: 0, k: 4 },
+        Insn { code: IF_EQ, jt: 1, jf: 0, k: ARCH_X86_64 },
+        Insn { code: RETURN, jt: 0, jf: 0, k: RET_KILL_PROCESS },
+        Insn { code: LOAD, jt: 0, jf: 0, k: 0 },
+    ]
+    for i in 0..rules.len() {
+        let seen = false
+        for k in 0..i { if rules[k].number == rules[i].number { seen = true } }
+        if seen { continue }
+        let body: Vec<Insn> = []
+        for k in i..rules.len() { if rules[k].number == rules[i].number { for c in rules[k].code { body.push(c) } } }
+        body.push(Insn { code: RETURN, jt: 0, jf: 0, k: default })
+        out.push(Insn { code: IF_EQ, jt: 1, jf: 0, k: rules[i].number })
+        out.push(Insn { code: JUMP, jt: 0, jf: 0, k: body.len().to_u32() })
+        for c in body { out.push(c) }
+    }
+    out.push(Insn { code: RETURN, jt: 0, jf: 0, k: default })
+    if out.len() > MAX_PROGRAM { fail bad("the program is longer than $MAX_PROGRAM instructions") }
+    let words: Vec<u64> = []
+    for c in out { words.push(c.code.to_u64() | (c.jt.to_u64() << 16) | (c.jf.to_u64() << 24) | (c.k.to_u64() << 32)) }
+    words
+}
+
+pub fn parse(text: str) -> Filters fails { fc.sys.Error } {
+    try {
+        let j = std.json.Cursor.new(std.bytes.of_str(text))
+        Filters { vmm: compile(j.field("vmm")?)?, vcpu: compile(j.field("vcpu")?)? }
+    } catch {
+        std.json.Bad { .. } => fail bad("malformed JSON, or no vmm or vcpu entry"),
+        fc.sys.Error { what } => fail fc.sys.Error { what },
+    }
+}
+
+/// Puts the calling thread under `program`, or the whole process. An empty one does nothing.
+pub fn install(program: Vec<u64>, whole_process: bool) needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
+    if program.len() == 0 { return }
+    let buf = fc.sys.alloc(16 + program.len() * 8)?
+    buf.put16(0, program.len().to_u16())
+    buf.put64(8, buf.addr + 16)
+    for i in 0..program.len() { buf.put64(16 + i * 8, program[i]) }
+    // PR_SET_NO_NEW_PRIVS, then SECCOMP_SET_MODE_FILTER, with SECCOMP_FILTER_FLAG_TSYNC for all threads.
+    let done = (fc.sys.Sys.prctl(38, 1, 0, 0, 0) ?? -1) == 0
+    let set = done && (fc.sys.Sys.syscall(317, 1, if whole_process { 1 } else { 0 }, buf.addr, 0, 0) ?? -1) == 0
+    let _ = fc.sys.Sys.munmap(buf.addr, buf.len) ?? -1
+    if !set { fail fc.sys.Error { what: "cannot install the seccomp filter" } }
+}

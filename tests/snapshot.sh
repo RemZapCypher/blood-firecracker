@@ -15,13 +15,13 @@ api() { curl -s -m 20 --unix-socket "$T/api" -X "$1" "http://localhost$2" ${3:+-
 run() {
     local N; N=$(($(cat "$T/n" 2>/dev/null || echo 0) + 1)); echo $N > "$T/n"
     echo "echo beg''in$N; $1; echo; echo en''d$N" > "$T/in"
-    for _ in $(seq 100); do grep -aq "^end$N" "$LOG" && break; sleep 0.1; done
+    for _ in $(seq 100); do kill -0 $VMM 2>/dev/null || break; grep -aq "^end$N" "$LOG" && break; sleep 0.1; done
     sed -n "/^begin$N/,/^end$N/p" "$LOG" | tr -d '\r' | sed '1d;$d'
 }
 # vmm NAME: starts a fresh process, logging to a file of that name.
 vmm() {
     LOG=$T/$1; rm -f "$T/api" "$T/v"
-    build/firecracker --id test --api-sock "$T/api" < "$T/in" > "$LOG" 2>&1 & VMM=$!
+    ${FC:-build/firecracker} --id test --api-sock "$T/api" < "$T/in" > "$LOG" 2>&1 & VMM=$!
     for _ in $(seq 50); do [ -S "$T/api" ] && break; sleep 0.05; done
 }
 end() { kill -9 $VMM; wait $VMM 2>/dev/null; }
@@ -52,8 +52,8 @@ cat > "$T/vm.json" <<J
  "vsock":{"guest_cid":3,"uds_path":"$T/v"},"entropy":{},
  "balloon":{"amount_mib":0,"deflate_on_oom":true,"stats_polling_interval_s":1}}
 J
-build/firecracker --id test --api-sock "$T/api" --config-file "$T/vm.json" < "$T/in" > "$LOG" 2>&1 & VMM=$!
-for _ in $(seq 150); do grep -aq 'root@ubuntu' "$LOG" && break; sleep 0.1; done; sleep 0.5
+${FC:-build/firecracker} --id test --api-sock "$T/api" --config-file "$T/vm.json" < "$T/in" > "$LOG" 2>&1 & VMM=$!
+for _ in $(seq 150); do kill -0 $VMM 2>/dev/null || break; grep -aq 'root@ubuntu' "$LOG" && break; sleep 0.1; done; sleep 0.5
 MARK=before
 SUM=$(run "echo $MARK > /tmp/mark; head -c 20000000 /dev/urandom > /tmp/blob; sha256sum < /tmp/blob")
 UP=$(run 'cut -d" " -f1 /proc/uptime')

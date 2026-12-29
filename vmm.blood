@@ -40,6 +40,8 @@ pub struct Gate {
 pub struct Vm {
     kvm: i32, fd: i32, mem: fc.mem.GuestMemory, vcpus: Vec<Vcpu>, tty: fc.console.Saved, wake: i32,
     gate: Gate, devices: std.sync.Mutex<Devices>,
+    /// The seccomp filter each vCPU thread puts on itself.
+    filter: Vec<u64> = [],
 }
 
 pub fn setup_vm(kvm: i32) -> i32 needs { fc.sys.Sys, std.Unsafe } fails { fc.sys.Error } {
@@ -234,7 +236,8 @@ pub fn Vm.pause(vm: Vm) needs { fc.sys.Sys } {
     while vm.gate.parked.load(.SeqCst) < vm.vcpus.len() {
         for i in 0..vm.gate.tids.len() {
             let tid = vm.gate.tids[i].load(.SeqCst)
-            if tid != 0 { let _ = fc.sys.Sys.tgkill(fc.sys.Sys.getpid(), tid.to_i32(), KICK) ?? -1 }
+            // tgkill, which musl does not wrap.
+            if tid != 0 { let _ = fc.sys.Sys.syscall(234, fc.sys.Sys.getpid().to_u64(), tid.to_u64(), KICK.to_u64(), 0, 0) ?? -1 }
         }
         let _ = fc.sys.Sys.usleep(500)
     }
@@ -265,6 +268,7 @@ pub fn Vm.run_vcpu(vm: Vm, v: Vcpu) needs { fc.sys.Sys, fc.kvm.Kvm, std.Unsafe }
     if (fc.sys.Sys.ioctl(v.fd, fc.kvm.SET_SIGNAL_MASK, v.mask.addr + 256) ?? -1) != 0 {
         vm.stop(1, "vCPU ${v.index}: cannot set the signal mask")
     }
+    try { fc.seccomp.install(vm.filter, false)? } catch { fc.sys.Error { what } => vm.stop(1, "vCPU ${v.index}: $what") }
     vm.gate.tids[v.index.to_u64()].store(fc.sys.Sys.gettid().to_u32(), .SeqCst)
     vm.gate.wait()
     while true {

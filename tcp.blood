@@ -188,7 +188,7 @@ fn Conn.accept(mut c: Conn, t: [u8], data: [u8], flags: u8, now: u64) -> bool {
 /// Answers the requests that have fully arrived, one response at a time.
 fn Conn.serve(mut c: Conn, store: fc.mmds.Store, nonce: [u8], now: u64) {
     if c.output.len() > 0 || c.rejected { return }
-    match fc.http.parse(c.input) {
+    match fc.http.parse(c.input, 51200) {
         .Ready(r, used) => {
             c.input.consume(used)
             c.output.push_str(store.answer(r, nonce, now / 1000000))

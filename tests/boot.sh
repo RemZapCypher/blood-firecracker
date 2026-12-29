@@ -13,7 +13,7 @@ args='"boot_args":"console=ttyS0 reboot=k panic=1"'
 guest() {
     echo "$2" > "$T/$1.json"
     { for _ in $(seq 60); do grep -aq "${4:-root@ubuntu}" "$T/$1.log" 2>/dev/null && break; sleep 0.5; done
-      sleep 1; echo "$3"; sleep 8; } | timeout 60 build/firecracker --no-api --config-file "$T/$1.json" > "$T/$1.log" 2>&1
+      sleep 1; echo "$3"; sleep 8; } | timeout 60 ${FC:-build/firecracker} --no-api --config-file "$T/$1.json" > "$T/$1.log" 2>&1
     echo "exit=$?" >> "$T/$1.log"
 }
 check() { if grep -aq -- "$3" "$T/$1.log"; then echo "ok   $2"; else echo "FAIL $2"; tail -c 1500 "$T/$1.log"; echo 1 > "$T/failed"; fi; }

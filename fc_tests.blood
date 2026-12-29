@@ -143,13 +143,13 @@ test "mac addresses" {
 
 test "http requests are framed by their length" {
     let text = "PUT /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhiGET"
-    let .Ready(r, used) = fc.http.parse(std.bytes.of_str(text)) else { fail std.NotFound {} }
+    let .Ready(r, used) = fc.http.parse(std.bytes.of_str(text), 51200) else { fail std.NotFound {} }
     assert r.method == "PUT" && r.path == "/a" && r.body == "hi"
     assert used == text.len() - 3
-    assert fc.http.parse(std.bytes.of_str("PUT /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nh")) is .Incomplete
-    assert fc.http.parse(std.bytes.of_str("PUT /a HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")) is .Expects
-    assert fc.http.parse(std.bytes.of_str("GET /\r\n\r\n")) is .Bad(_)
-    assert fc.http.parse(std.bytes.of_str("PUT / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n")) is .Bad(_)
+    assert fc.http.parse(std.bytes.of_str("PUT /a HTTP/1.1\r\nContent-Length: 2\r\n\r\nh"), 51200) is .Incomplete
+    assert fc.http.parse(std.bytes.of_str("PUT /a HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n"), 51200) is .Expects
+    assert fc.http.parse(std.bytes.of_str("GET /\r\n\r\n"), 51200) is .Bad(_)
+    assert fc.http.parse(std.bytes.of_str("PUT / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n"), 51200) is .Bad(_)
 }
 
 test "a rate limiter spends its burst, then refills with time" {
@@ -309,4 +309,59 @@ test "a state file detects damage" {
     assert (try r.u32()) is .Err(_)
     out[9] = 1
     assert (try fc.state.open(move out)) is .Err(_)
+}
+
+/// Runs a compiled filter over one system call, as the kernel's classic BPF would.
+fn filtered(program: Vec<u64>, number: u64, args: [u64]) -> u32 {
+    let data: Vec<u32> = [number.to_u32(), 0xc000003e, 0, 0]
+    for i in 0..6 { let v = if i < args.len() { args[i] } else { 0 }; data.push(v.to_u32()); data.push((v >> 32).to_u32()) }
+    let a: u32 = 0
+    let pc: u64 = 0
+    loop {
+        let k = (program[pc] >> 32).to_u32()
+        let yes = program[pc] >> 16 & 0xff
+        let no = program[pc] >> 24 & 0xff
+        pc += 1
+        match program[pc - 1] & 0xffff {
+            0x20 => { a = data[k.to_u64() / 4] },
+            0x54 => { a = a & k },
+            0x05 => { pc += k.to_u64() },
+            0x15 => { pc += if a == k { yes } else { no } },
+            0x25 => { pc += if a > k { yes } else { no } },
+            0x35 => { pc += if a >= k { yes } else { no } },
+            _ => return k,
+        }
+    }
+}
+
+test "seccomp conditions compile to what they say" {
+    let ok: u32 = 0x7fff0000
+    let big: u64 = 0x500000005
+    for (op, below, same, above) in [("eq", false, true, false), ("ne", true, false, true), ("lt", true, false, false),
+        ("le", true, true, false), ("gt", false, false, true), ("ge", false, true, true)] {
+        let one = "{\"default_action\":\"trap\",\"filter_action\":\"allow\",\"filter\":[{\"syscall\":\"read\",\"args\":[{\"index\":1,\"type\":\"qword\",\"op\":\"$op\",\"val\":$big}]},{\"syscall\":\"close\"}]}"
+        let p = fc.seccomp.parse("{\"vmm\":$one,\"vcpu\":$one}")?.vmm
+        for (v, want) in [(big - 1, below), (0x4ffffffffu64, below), (big, same), (big + 1, above), (0x600000000u64, above)] {
+            assert (filtered(p, 0, [9, v]) == ok) == want
+        }
+        assert filtered(p, 3, []) == ok
+        assert filtered(p, 1, [9, big]) == 0x30000
+    }
+}
+
+test "the built-in filters allow the VMM's calls and no others" {
+    let f = fc.seccomp.parse(fc.filters.DEFAULT)?
+    let ok: u32 = 0x7fff0000
+    let trap: u32 = 0x30000
+    assert filtered(f.vcpu, 16, [5, 0xae80]) == ok // KVM_RUN
+    assert filtered(f.vcpu, 16, [5, 0xffffffff0000ae80]) == ok // libc may sign-extend the request
+    assert filtered(f.vcpu, 16, [5, 0xae41]) == trap // KVM_CREATE_VCPU
+    assert filtered(f.vcpu, 257, []) == trap // openat
+    assert filtered(f.vmm, 257, []) == ok
+    assert filtered(f.vmm, 59, []) == trap // execve
+    assert filtered(f.vmm, 9, [0, 4096, 3, 0x22]) == ok
+    assert filtered(f.vmm, 9, [0, 4096, 7, 0x22]) == trap // PROT_EXEC
+    assert filtered(f.vmm, 435, []) == 0x50026 // clone3: ENOSYS
+    assert filtered(f.vmm, 41, [1, 0x80801, 0]) == ok
+    assert filtered(f.vmm, 41, [2, 0x80801, 0]) == trap // AF_INET
 }

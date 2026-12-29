@@ -395,3 +395,13 @@ pub fn Config.json(c: Config) -> str {
     out.push("}")
     out
 }
+
+/// An instance ID is 1 to 64 letters, digits and dashes.
+pub fn check_id(id: str) fails { fc.sys.Error } {
+    if id.len() == 0 || id.len() > 64 { fail invalid("the instance ID must have 1 to 64 characters") }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') {
+            fail invalid("the instance ID may hold only letters, digits and dashes")
+        }
+    }
+}

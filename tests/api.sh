@@ -16,7 +16,7 @@ api() { curl -s -m 10 --unix-socket "$T/api" -X "$1" "http://localhost$2" ${3:+-
 run() {
     local N; N=$(($(cat "$T/n" 2>/dev/null || echo 0) + 1)); echo $N > "$T/n"
     echo "echo beg''in$N; $1; echo; echo en''d$N" > "$T/in"
-    for _ in $(seq 150); do grep -aq "^end$N" "$T/log" && break; sleep 0.1; done
+    for _ in $(seq 150); do kill -0 $VMM 2>/dev/null || break; grep -aq "^end$N" "$T/log" && break; sleep 0.1; done
     sed -n "/^begin$N/,/^end$N/p" "$T/log" | tr -d '\r' | sed '1d;$d'
 }
 
@@ -24,7 +24,7 @@ ip link set lo up
 ip tuntap add tap0 mode tap && ip addr add 172.16.0.1/30 dev tap0 && ip link set tap0 up
 truncate -s 32M "$T/a.img"; truncate -s 48M "$T/b.img"
 mkfifo "$T/in"; sleep 600 > "$T/in" & HOLD=$!
-build/firecracker --id test --api-sock "$T/api" < "$T/in" > "$T/log" 2>&1 & VMM=$!
+${FC:-build/firecracker} --id test --api-sock "$T/api" < "$T/in" > "$T/log" 2>&1 & VMM=$!
 for _ in $(seq 50); do [ -S "$T/api" ] && break; sleep 0.05; done
 
 is "GET / before boot" "$(api GET /)" '*"state":"Not started"*200'
@@ -41,7 +41,7 @@ is "entropy" "$(api PUT /entropy '{}')" 204
 is "balloon" "$(api PUT /balloon '{"amount_mib":0,"deflate_on_oom":true,"stats_polling_interval_s":1}')" 204
 is "start" "$(api PUT /actions '{"action_type":"InstanceStart"}')" 204
 is "a second start is refused" "$(api PUT /actions '{"action_type":"InstanceStart"}')" '*after starting*400'
-for _ in $(seq 100); do grep -aq 'root@ubuntu' "$T/log" && break; sleep 0.1; done; sleep 0.5
+for _ in $(seq 100); do kill -0 $VMM 2>/dev/null || break; grep -aq 'root@ubuntu' "$T/log" && break; sleep 0.1; done; sleep 0.5
 
 is "vCPUs" "$(run nproc)" 2
 is "MTU reaches the guest" "$(run 'cat /sys/class/net/eth0/mtu')" 1400

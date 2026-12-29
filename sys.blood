@@ -47,10 +47,13 @@ pub shareable extern service Sys {
     fn mincore(addr: u64, len: u64, out: u64) -> i32 fails { std.os.Errno } = "mincore"
     fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    fn clock_gettime(id: i32, out: u64) -> i32 fails { std.os.Errno } = "clock_gettime"
     fn usleep(us: u32) -> i32 = "usleep"
     fn gettid() -> i32 = "gettid"
     fn getpid() -> i32 = "getpid"
-    fn tgkill(pid: i32, tid: i32, signal: i32) -> i32 fails { std.os.Errno } = "tgkill"
+    /// A system call by number, for those that not every libc wraps.
+    fn syscall(number: i64, ...a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn prctl(option: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
     fn pthread_sigmask(how: i32, set: u64, old: u64) -> i32 = "pthread_sigmask"
     fn sigtimedwait(set: u64, info: u64, timeout: u64) -> i32 fails { std.os.Errno } = "sigtimedwait"
     fn lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
@@ -262,4 +265,13 @@ pub fn unix_connect(path: str) -> i32 needs { Sys, std.Unsafe } fails { Error } 
         fail Error { what: "cannot connect to $path" }
     }
     fd
+}
+
+/// Microseconds on a clock: 1 is `CLOCK_MONOTONIC`, 2 this process's CPU time.
+pub fn clock_us(id: i32) -> u64 needs { Sys, std.Unsafe } {
+    let t = alloc(16) ?? { return 0 }
+    let _ = Sys.clock_gettime(id, t.addr) ?? -1
+    let us = t.get64(0) * 1000000 + t.get64(8) / 1000
+    let _ = Sys.munmap(t.addr, t.len) ?? -1
+    us
 }
