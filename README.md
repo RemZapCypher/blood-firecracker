@@ -1,4 +1,4 @@
-# bloody-firecracker
+# blood-firecracker
 
 [Firecracker](https://github.com/firecracker-microvm/firecracker), rewritten in [Blood](https://github.com/anomalyco/blood).
 It boots Ubuntu 24.04 to a root shell on KVM.
