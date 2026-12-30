@@ -127,7 +127,7 @@ is "the wall clock caught up" "$(d=$(($(date +%s) - $(run 'date +%s'))); echo $(
 end
 
 if [ -w /dev/userfaultfd ]; then
-    python3 -I tests/uffd.py "$T/uffd" "$T/m2" > "$T/faults" 2>&1 & U=$!
+    python3 -I tests/support/uffd.py "$T/uffd" "$T/m2" > "$T/faults" 2>&1 & U=$!
     for _ in $(seq 50); do [ -S "$T/uffd" ] && break; sleep 0.05; done
     vmm log4
     is "load through a page fault handler" "$(api PUT /snapshot/load "{\"snapshot_path\":\"$T/s2\",\"mem_backend\":{\"backend_type\":\"Uffd\",\"backend_path\":\"$T/uffd\"},\"resume_vm\":true,

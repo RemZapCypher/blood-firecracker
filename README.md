@@ -86,9 +86,26 @@ sudo build/static/jailer --id vm-1 --exec-file build/static/firecracker --uid 12
 }
 ```
 
+## Source layout
+
+- `src/main.blood`: the entry point, and which program a name such as `jailer` starts
+- `src/api/`: the API, its HTTP server, and the configuration
+- `src/vmm/`: the virtual machine, KVM, guest memory, and snapshots
+- `src/arch/`: what depends on the CPU: memory layout, kernel loading, CPU templates, and what only one
+  architecture needs in `x86_64/` and `aarch64/`
+- `src/devices/`: PCI and the serial port, and the virtio devices with their backends in `virtio/`
+- `src/mmds/`: the metadata service and its network stack
+- `src/security/`: seccomp and the jailer
+- `src/debug/`: the GDB server
+- `src/tools/`: the helper programs
+- `src/util/`: system calls, the console, logging, and metrics
+- `tests/`: the unit tests in `unit.blood`, a script for each integration suite, and what those use in `support/`
+
+Blood finds definitions by `namespace`, not by path, so files can move without changes to the code.
+
 ## Test
 
-`blood test` runs the unit tests. `tests/boot.sh` boots real guests, `tests/api.sh` drives one through the API
+`blood test` runs the unit tests in `tests/unit.blood`. `tests/boot.sh` boots real guests, `tests/api.sh` drives one through the API
 with every device attached, `tests/snapshot.sh` saves and restores one, `tests/shape.sh`
 covers CPU templates and kinds of memory, `tests/memory.sh` pmem, hotplug, hinting and reporting,
 `tests/disk.sh` the block device's options, `tests/pci.sh` PCI and hot-plug, `tests/gdb.sh` debugging, `tests/tools.sh` the helper programs, and `tests/jail.sh` boots one in a jail.

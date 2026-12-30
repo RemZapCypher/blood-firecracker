@@ -84,7 +84,7 @@ is "save it" "$(api PUT /snapshot/create "{\"snapshot_path\":\"$D/state\",\"mem_
 S=$D
 if [ -w /dev/userfaultfd ]; then
     vmm again
-    python3 -I tests/uffd.py "$D/peer" "$S/memory" > "$D/faults" 2>&1 & U=$!; echo $U >> "$D/pids"
+    python3 -I tests/support/uffd.py "$D/peer" "$S/memory" > "$D/faults" 2>&1 & U=$!; echo $U >> "$D/pids"
     for _ in $(seq 50); do [ -S "$D/peer" ] && break; sleep 0.05; done
     is "load into shared memory" "$(api PUT /snapshot/load "{\"snapshot_path\":\"$S/state\",\"mem_backend\":{\"backend_type\":\"SharedMemfd\",\"backend_path\":\"$D/peer\"},\"resume_vm\":true}")" 204
     is "it runs on" "$(run 'cat /mark')" seen-from-outside

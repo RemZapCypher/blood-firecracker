@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests the aarch64 build on any machine: QEMU emulates an ARM host with KVM, on which
-# tests/arm-inside.sh runs guests as root. Takes the suites to run: mmio pci gicv2 tools jail gdb.
+# tests/support/arm-inside.sh runs guests as root. Takes the suites to run: mmio pci gicv2 tools jail gdb.
 # $FC is a static aarch64 build. $ARM_DIR holds:
 #   vmlinuz   an aarch64 kernel for the host, with KVM built in (Alpine's linux-virt)
 #   modules/  that kernel's tun.ko, unpacked
@@ -42,7 +42,7 @@ sh ./arm-inside.sh; poweroff -f
 I
 chmod +x "$T/guest/init" "$T/host/init"
 pack "$T/guest" "$T/host/f/initrd"
-cp "$FC" "$T/host/f/firecracker"; cp "$A/Image" "$A/modules/tun.ko" tests/arm-inside.sh "$T/host/f/"
+cp "$FC" "$T/host/f/firecracker"; cp "$A/Image" "$A/modules/tun.ko" tests/support/arm-inside.sh "$T/host/f/"
 pack "$T/host" "$T/initramfs"
 
 # host SUITE: one emulated machine.
